@@ -15,7 +15,7 @@ const StateSchema = z.object({
   setting: z.object({ previous: z.boolean().optional() }).strict().optional(),
 }).strict()
 const IndexSchema = PendingSchema
-const OwnerSchema = z.object({ sessionID: z.string().min(1) }).strict()
+const OwnerSchema = z.object({ sessionID: z.string().min(1).refine((id) => !/[\uD800-\uDFFF]/u.test(id)) }).strict()
 type State = z.infer<typeof StateSchema>
 
 export class StoreError extends Error {
@@ -218,10 +218,10 @@ export function createStore(storage: Storage) {
   const owners = Effect.fnUntraced(function* (after?: string) {
     const page = yield* storage.scan({ prefix: ownerPrefix, limit: 25, ...(after ? { after } : {}) })
     return {
-      ids: page.entries.map((entry) => {
-        const value = OwnerSchema.parse(entry.value)
-        if (entry.key !== ownerKey(value.sessionID)) throw new StoreError()
-        return value.sessionID
+      ids: page.entries.flatMap((entry) => {
+        const result = OwnerSchema.safeParse(entry.value)
+        if (!result.success || entry.key !== ownerKey(result.data.sessionID)) return []
+        return [result.data.sessionID]
       }),
       next: page.next,
     }

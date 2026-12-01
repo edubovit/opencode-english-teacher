@@ -2,7 +2,7 @@
 
 ## Setup
 
-Use Node 24+ and npm. The plugin, client and theme packages target [OpenCode 2.3.2](https://github.com/anomalyco/opencode/releases/tag/v2.3.2). Development uses the [host's runtime versions](https://github.com/anomalyco/opencode/blob/v2.3.2/package.json): Effect 4.1.0, OpenTUI 0.8.4, Solid 1.9.17 and Bun 1.4.4. Keep the lockfile in sync; do not resolve host peers with `--force`.
+Use Node 24+ and npm. The plugin, client and theme packages target [OpenCode 2.4.3](https://github.com/anomalyco/opencode/releases/tag/v2.4.3). Development uses the [host's runtime versions](https://github.com/anomalyco/opencode/blob/v2.4.3/package.json): Effect 4.1.0, OpenTUI 0.9.9, Solid 1.9.17 and Bun 1.4.4. Keep the lockfile in sync; do not resolve host peers with `--force`.
 
 ```sh
 npm ci --ignore-scripts
@@ -12,7 +12,7 @@ npm run check
 
 The Node engine warning from OpenTUI concerns its Node renderer backend. Renderer tests run on the pinned optional Bun binary instead. OpenCode supplies its own host runtime for plugins; do not bundle a second Effect/OpenTUI instance or use private host imports.
 
-The build compiles TUI JSX into `dist/tui.js` using the public OpenTUI Solid Bun plugin. All package imports remain external; host runtimes are not bundled. Rebuild after changing UI/shared client code. OpenTUI 0.8's runtime transform skips `node_modules`, so publishing raw TSX alone does not work. `npm pack` runs the build through `prepack`; consumer installation requires no lifecycle scripts. Server code remains TypeScript and has no JSX.
+The build compiles TUI JSX into `dist/tui.js` using the public OpenTUI Solid Bun plugin. All package imports remain external; host runtimes are not bundled. Rebuild after changing UI/shared client code. `npm pack` runs the build through `prepack`; consumer installation requires no lifecycle scripts. Server code remains TypeScript and has no JSX.
 
 ## Tests
 
@@ -41,14 +41,14 @@ Test package contents with `npm pack --dry-run`. Test a freshly packed install t
 
 ## Architecture
 
-- The server observes successful user admissions. It ignores children, synthetic/control input, and foreign locations.
+- The server observes successful user admissions. It ignores children, synthetic/control input, and foreign locations. Root user admissions from native automations and goal kickoffs have recognizable metadata. The 2.4.3 daily memory prompt has no origin marker; match its fixed opening line before processing any embedded transcript.
 - Local filtering removes obvious source/code material. Mention offsets must match the admitted text; a shifted offset is usable only when the label has one unambiguous match. If it cannot be located safely, skip the message. Global user-owned teacher instructions, a fixed response/isolation contract, and one filtered message form a stateless request. Language/authorship decisions that cannot be made locally remain conservative model judgments.
-- Configuration determines model/variant precedence. The teacher inherits the catalog selection, not a later `experimental.model.resolve` rewrite in the [session runner](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/core/src/session/runner/model.ts). Session metadata is used only for routing, eligibility, and model selection; it is never analysis input.
+- Configuration determines model/variant precedence. An explicit model override must be listed in the enabled chat catalog, even if the stateless API could resolve it by ID. Variant validation stays with the host. The teacher inherits the catalog selection, not a later `experimental.model.resolve` rewrite in the [session runner](https://github.com/anomalyco/opencode/blob/v2.4.3/packages/core/src/session/runner/model.ts). Session metadata is used only for routing, eligibility, and model selection; it is never analysis input.
 - Plugin storage owns corrections and session settings. Native session history, metadata, and model state are not modified.
 - Authenticated native RPC connects the server and TUI. Shared schemas validate inputs, outputs, stored comments, and model results.
 - Corrections are rendered by the UI, not copied as arbitrary model-formatted Markdown. Page Up means older; Page Down means newer.
 
-The public stateless API is `ctx.experimental.generate.text`. Do not substitute `session.generate`, which includes history and agent context. The [2.3.2 Promise plugin adapter](https://github.com/anomalyco/opencode/blob/v2.3.2/packages/plugin/src/promise/adapter.ts) does not forward API request cancellation signals; the server uses Effect lifetime/interruption and stale-result guards instead.
+The server calls [`ctx.experimental.generate.text`](https://github.com/anomalyco/opencode/blob/v2.4.3/packages/core/src/generate.ts) in a scoped Effect and rejects stale results after interruption. Do not substitute `session.generate`, which includes history and agent context.
 
 The stateless response exposes text, not usage or finish-reason metadata. Schema validation catches malformed/truncated JSON; it cannot prove semantic completeness or that a provider stopped for the intended reason.
 
@@ -73,12 +73,9 @@ Final authorization settles under the session reservation immediately before cle
 
 ## Dependency audit
 
-The pinned host dependency family includes transitive `glob` and `minimatch` advisories:
+Run `npm audit` on the checkout and separately on a clean package consumer. Checkout overrides update Windows [`cross-spawn`](https://github.com/advisories/GHSA-ghv9-86vm-4v8m), pick the [glob cancellation backport](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4), and remove an older glob branch. [npm applies overrides only from the installation root](https://docs.npmjs.com/cli/v12/configuring-npm/package-json#overrides). Installing the plugin as a dependency does not apply these overrides; they do not patch OpenCode's executable either.
 
-- [Glob cancellation bypass](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4).
-- [Minimatch pattern amplification](https://github.com/advisories/GHSA-g3hv-75wg-m249).
-
-Do not force incompatible major-version overrides merely to remove audit output. The teacher does not accept glob patterns or traverse files during analysis, but that does not establish safety of every host or development-tool path. Recheck `npm audit` and compatible upstream releases before distribution.
+The locked tree still contains advisories for [tar synchronous extraction](https://github.com/advisories/GHSA-25mm-r35j-6hgm), [glob ignore patterns](https://github.com/advisories/GHSA-qxr8-q827-836c), and minimatch [pattern amplification](https://github.com/advisories/GHSA-g3hv-75wg-m249) and [escaping](https://github.com/advisories/GHSA-c859-jr93-m5j4). Do not force incompatible major versions or downgrade tar merely to silence the scanner. The teacher does not pass message text to a shell, archive extractor, or filesystem glob. That is not a safety claim about the host or its package manager.
 
 ## Release gate
 

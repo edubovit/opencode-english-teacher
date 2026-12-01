@@ -26,20 +26,29 @@ export interface Catalog {
   defaultModel: () => Effect.Effect<CatalogModel | undefined, unknown>
 }
 
+const checkModel = Effect.fnUntraced(function* (ref: ModelRef, catalog: Catalog) {
+  if (!(yield* catalog.models()).some((model) => model.providerID === ref.providerID && model.id === ref.id))
+    return yield* Effect.fail(new ModelUnavailable())
+})
+
 export const resolveSourceModel = Effect.fnUntraced(function* (session: SessionSnapshot, catalog: Catalog) {
-  if (session.model) return { ...session.model }
+  if (session.model) {
+    yield* checkModel(session.model, catalog)
+    return { ...session.model }
+  }
   const agents = yield* catalog.agents()
   const agent = session.agent
     ? agents.find((agent) => agent.id === session.agent)
     : agents.find((agent) => !agent.hidden && agent.mode !== "subagent")
+  let available: readonly CatalogModel[] | undefined
   if (agent?.model) {
-    const available = yield* catalog.models()
+    available = yield* catalog.models()
     if (available.some((model) => model.providerID === agent.model?.providerID && model.id === agent.model.id))
       return { ...agent.model }
   }
   const selected = yield* catalog.defaultModel()
   if (selected?.package) return { providerID: selected.providerID, id: selected.id }
-  const available = yield* catalog.models()
+  available ??= yield* catalog.models()
   const fallback = available.find((model) => model.package && [model.capabilities.input, model.capabilities.output]
     .every((types) => types.length === 0 || types.some((type) => type.startsWith("text"))))
   if (!fallback) return yield* Effect.fail(new ModelUnavailable())
@@ -84,6 +93,7 @@ export function admittedText(payload: TextPayload): string {
 const MentionSchema = z.object({ mention: z.object({ start: z.number(), end: z.number(), text: z.string() }).optional() })
 const AttachmentsSchema = z.custom<unknown[]>((value) => Array.isArray(value) && value.length <= MAX_ATTACHMENTS)
   .pipe(z.array(MentionSchema)).optional()
+const AutomationMarker = z.object({ id: z.string(), run: z.number() })
 const AdmissionEventSchema = z.object({
   type: z.literal("session.inbox.enqueued"),
   created: z.number().finite(),
@@ -96,6 +106,7 @@ const AdmissionEventSchema = z.object({
       type: z.literal("user"),
       payload: z.object({
         text: z.string(),
+        metadata: z.object({ automation: z.unknown().optional(), source: z.unknown().optional(), goalID: z.unknown().optional() }).optional(),
         files: AttachmentsSchema,
         agents: AttachmentsSchema,
         skills: AttachmentsSchema,
@@ -109,6 +120,10 @@ export function admissionFromEvent(raw: unknown, directory: string, workspaceID?
   if (!parsed.success || parsed.data.location.directory !== directory || parsed.data.location.workspaceID !== workspaceID) return
   const event = parsed.data
   const payload = event.data.item.payload
+  const metadata = payload.metadata
+  if (metadata?.automation && AutomationMarker.safeParse(metadata.automation).success) return
+  if (metadata?.source === "goal" && typeof metadata.goalID === "string") return
+  if (payload.text.startsWith("Daily memory maintenance. Nobody is watching; don't ask questions.\n")) return
   return {
     sessionID: event.data.sessionID,
     id: event.data.inboxID,
@@ -155,6 +170,7 @@ export function makeHost(ctx: Plugin.Context): Omit<TeacherHost, "changed" | "co
       Effect.catch((error) => missingSession.safeParse(error).success ? Effect.succeed(null) : Effect.fail(error)),
     ),
     sourceModel: (session) => resolveSourceModel(session, catalog),
+    checkModel: (ref) => checkModel(ref, catalog),
     instructions: () => Effect.tryPromise({ try: () => readTeacherPrompt(), catch: () => new PromptFileError() }),
     generate: (prompt, model) => ctx.experimental.generate.text({ prompt, model: hostModel(model) })
       .pipe(Effect.map((result) => result.text)),

@@ -12,7 +12,7 @@ Analysis consumes additional model usage, including when no correction is return
 
 ## Install from a checkout
 
-Use OpenCode 2.3.2. Later V2 versions may work but need their own compatibility check. Building from a checkout needs Node 24 or newer.
+Use OpenCode 2.4.3. Later V2 versions need their own compatibility check. Building from a checkout needs Node 24 or newer.
 
 In this repository:
 
@@ -38,11 +38,13 @@ Add the plugin **directory** to your global `opencode.json(c)` for all projects,
 }
 ```
 
-This example selects GPT-6.1 Terra with low reasoning. The model and variant must be available in your OpenCode configuration. The plugin reuses host authentication; it requires no separate API key.
+This example selects GPT-6.1 Terra with low reasoning. The model must be in the location's enabled chat model list and support the requested variant. A stale override fails instead of sending text to a disabled model or falling back. The plugin reuses host authentication; it requires no separate API key.
 
 OpenCode watches configuration changes. Use `/reload` if necessary. The package includes both server and TUI entrypoints; do not register its TUI a second time in `cli.json`.
 
 This repository does not publish or install a registry release automatically. To distribute a local package, use `npm pack`; the package exports the same server and TUI entrypoints.
+
+If installing the tarball as a dependency, check the [dependency advisories](docs/contributing/DEVELOPMENT.md#dependency-audit). npm does not apply this checkout's security overrides to a consuming project.
 
 ## Use
 
@@ -94,7 +96,7 @@ Use nonblank UTF-8 text, at most 64 KiB. Invalid/unreadable files produce an ana
 ## Boundaries
 
 - Only new messages observed while the plugin is active and enabled are checked. No history backfill or replay of interrupted jobs.
-- All child sessions are excluded, including human messages typed directly into them. OpenCode does not provide reliable human/programmatic attribution; automated prompts in root sessions may be checked.
+- All child sessions are excluded, including human messages typed directly into them. The teacher skips recognized OpenCode automation, goal kickoff, and daily memory maintenance prompts. Other automated prompts in root sessions may be indistinguishable from human input.
 - Other languages and obvious copied text, code, logs, and quotations are not correction targets. Unmarked pasted prose cannot reliably be distinguished from original writing.
 - Comments describe the submitted text. Native undo does not rewrite teaching history. Forks start with their own settings and no copied teacher history.
 - Analysis failures appear in `/english`, not as corrections. A failed request does not mean the English is correct.

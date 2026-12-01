@@ -54,6 +54,7 @@ export function fakeHost() {
   const changes: string[] = []
   const host: TeacherHost = {
     directory: "project",
+    checkModel: () => Effect.void,
     instructions: () => Effect.succeed(DEFAULT_TEACHER_PROMPT),
     session: (id) => Effect.sync(() => structuredClone(sessions.get(id) ?? null)),
     sourceModel: (session) => Effect.sync(() => {

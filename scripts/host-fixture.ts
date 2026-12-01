@@ -2,7 +2,7 @@ import assert from "node:assert/strict"
 import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { once } from "node:events"
-import { access, mkdir, mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises"
+import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises"
 import { createServer, type ServerResponse } from "node:http"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
@@ -15,8 +15,8 @@ import { PLUGIN_ID, type Correction } from "../src/contracts.ts"
 
 export const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 export const providerID = "english-smoke-fixture"
-const hostVersion = "2.3.2"
-const hostRevision = "c0ad18b402eb2827fc1ee71c171b1177b3fc02d1"
+const hostVersion = "2.4.3"
+const hostRevision = "4e517ca4987fd57daffef1b47dd16c31c165b114"
 const headerEvidence = {
   revision: hostRevision,
   session: `https://github.com/anomalyco/opencode/blob/${hostRevision}/packages/core/src/session/model-request.ts`,
@@ -70,13 +70,15 @@ export async function fixture(options: { plugin?: string; pack?: boolean } = {})
   await mkdir(configDirectory, { recursive: true })
   Object.assign(env, {
     OPENCODE_CONFIG_DIR: configDirectory, OPENCODE_CONFIG_PROJECT_DISABLE: "true", OPENCODE_DISABLE_CLAUDE_CODE: "true",
-    OPENCODE_DISABLE_MODELS_FETCH: "true", OPENCODE_DISABLE_AUTOUPDATE: "true", OPENCODE_DISABLE_FFF: "true", OPENCODE_PASSWORD: password,
+    OPENCODE_MODELS_PATH: join(root, "empty-catalog.json"), OPENCODE_DISABLE_MODELS_FETCH: "true",
+    OPENCODE_DISABLE_AUTOUPDATE: "true", OPENCODE_DISABLE_FFF: "true", OPENCODE_PASSWORD: password,
     OPENCODE_LOG_LEVEL: "DEBUG", OPENCODE_DB: join(root, "data", "smoke.db"), LANG: "C.UTF-8", TERM: "xterm-256color",
     npm_config_userconfig: join(root, "npmrc"), npm_config_globalconfig: join(root, "global-npmrc"),
     npm_config_cache: join(root, "cache", "npm"), npm_config_registry: "https://registry.npmjs.org/",
   })
   await writeFile(env.npm_config_userconfig!, "")
   await writeFile(env.npm_config_globalconfig!, "")
+  await writeFile(env.OPENCODE_MODELS_PATH!, "{}")
   const version = spawnSync(executable, ["--version"], { cwd: workspace, env, encoding: "utf8", timeout: 20_000, windowsHide: true })
   assert.equal(version.status, 0, `Cannot execute native OpenCode; set OPENCODE_BIN. Artifacts: ${root}`)
   assert.equal(version.stdout.trim(), `opencode v${hostVersion}`, `This harness targets OpenCode ${hostVersion}; set OPENCODE_BIN`)
@@ -262,7 +264,9 @@ export async function fixture(options: { plugin?: string; pack?: boolean } = {})
   let config: Record<string, unknown>
   const writeOptions = async (options: Record<string, unknown>) => {
     config.plugins = ["-opencode.provider.*", { package: pathToFileURL(plugin).href, options }]
-    await writeFile(configPath, JSON.stringify(config, null, 2))
+    const next = configPath + ".tmp"
+    await writeFile(next, JSON.stringify(config, null, 2))
+    await rename(next, configPath)
   }
   const loaded = async (directory = workspace) => {
     await until(async () => {
@@ -270,11 +274,16 @@ export async function fixture(options: { plugin?: string; pack?: boolean } = {})
       assert.ok(list.every(item => item.source.type === "builtin" || item.id === PLUGIN_ID), "Unexpected external plugin loaded")
       const entry = list.find(item => item.id === PLUGIN_ID)
       if (entry?.state.status === "failed") throw new Error(`Production entrypoint failed: ${entry.state.error}`)
-      return entry?.state.status === "active" && entry.features.server && entry.features.tui
+      if (!entry) return false
+      assert.deepEqual(entry.source, { type: "local", path: plugin }, "Host loaded a different plugin directory")
+      return entry.state.status === "active" && entry.features.server && entry.features.tui && entry.features.rpc
     }, "production server/TUI discovery")
-    const models = (await client.model.list({ location: { directory } })).data
-    assert.equal(models.length, 2, "Unexpected provider model inventory")
-    assert.ok(models.every(model => model.providerID === providerID), "A non-fixture model is available")
+    await until(async () => {
+      const models = (await client.model.list({ location: { directory } })).data
+      if (!models.length) return false
+      assert.deepEqual(models.map(model => `${model.providerID}/${model.id}`).sort(), [`${providerID}/source`, `${providerID}/teacher`], "Unexpected provider model inventory")
+      return true
+    }, "fixture model inventory")
     assert.deepEqual(await client.credential.list(), [], "Private host discovered credentials")
   }
 
@@ -300,12 +309,12 @@ export async function fixture(options: { plugin?: string; pack?: boolean } = {})
       const install = join(root, "install")
       await mkdir(install)
       await writeFile(join(install, "package.json"), JSON.stringify({ name: "english-smoke-install", private: true, version: "0.0.0" }))
-      runNpm(["install", join(root, packed[0].filename), "--ignore-scripts", "--no-audit", "--no-fund", "--legacy-peer-deps", "--registry=https://registry.npmjs.org/"], install)
+      runNpm(["install", join(root, packed[0].filename), "--ignore-scripts", "--no-audit", "--no-fund", "--registry=https://registry.npmjs.org/"], install)
       plugin = join(install, "node_modules", PLUGIN_ID)
       await access(join(plugin, "server.ts"))
       await access(join(plugin, "tui.ts"))
       assert.equal(await fingerprint(plugin), sourceFingerprint, "Packed production contents differ from source")
-      checks.push("fresh npm pack and install (isolated npm config/cache; public package downloads only)")
+      checks.push("fresh npm pack and install with normal peer resolution (isolated npm config/cache; public package downloads only)")
     }
     provider.listen(0, "127.0.0.1")
     await once(provider, "listening")
@@ -319,7 +328,7 @@ export async function fixture(options: { plugin?: string; pack?: boolean } = {})
       $schema: "https://opencode.ai/config.json", model: `${providerID}/source`,
       providers: { [providerID]: { package: "@opencode/ai/providers/openai-compatible",
         settings: { baseURL: `http://127.0.0.1:${address.port}/v1`, apiKey: providerKey, encoding: "none", transport: "http" },
-        models: { source: model, teacher: model } } },
+        models: { source: model, teacher: model, disabled: { ...model, disabled: true } } } },
       policies: [{ action: "provider.use", resource: "*", effect: "deny" }, { action: "provider.use", resource: providerID, effect: "allow" }],
       permissions: [{ action: "*", resource: "*", effect: "deny" }, { action: "read", resource: "*", effect: "allow" }],
       agents: {

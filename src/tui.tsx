@@ -1,5 +1,5 @@
 import { Plugin } from "@opencode/plugin/tui"
-import { createEffect, createSignal, onCleanup, Show } from "solid-js"
+import { createSignal, onCleanup, Show } from "solid-js"
 import { PLUGIN_ID } from "./contracts.ts"
 import { teacherRemote, watchTeacher } from "./ui/client.ts"
 import { TeacherModel } from "./ui/model.ts"
@@ -11,17 +11,12 @@ export default Plugin.define({
   id: PLUGIN_ID,
   setup(api) {
     const views = new Map<TeacherModel, string>()
-    const seen = new Set<string>()
-    const [connectionEpoch, setConnectionEpoch] = createSignal(0)
     const [opening, setOpening] = createSignal(1)
     let disposed = false
     const refresh = (sessionID?: string) => {
       if (disposed) return
       for (const [model, id] of views) if (!sessionID || id === sessionID) model.changed()
     }
-    const connectedOff = api.data.on("server.connected", () => {
-      if (!disposed) setConnectionEpoch(value => value + 1)
-    })
     const routeOff = api.ui.router.register({
       name: PAGE,
       render: ({ data }) => <Show keyed when={opening()}>{(_generation) => {
@@ -36,18 +31,7 @@ export default Plugin.define({
         }} />
       }}</Show>,
     })
-    const slotOff = api.ui.slot({
-      append: "app",
-      render: () => {
-        createEffect(() => {
-          connectionEpoch()
-          api.client
-          onCleanup(watchTeacher(api, refresh, seen))
-          refresh()
-        })
-        return null
-      },
-    })
+    const stopWatching = watchTeacher(api, refresh)
     api.keymap.layer(() => ({
       mode: "global",
       commands: [{
@@ -70,8 +54,7 @@ export default Plugin.define({
     }))
     return () => {
       disposed = true
-      connectedOff()
-      slotOff()
+      stopWatching()
       for (const model of views.keys()) model.dispose()
       views.clear()
       routeOff()

@@ -187,48 +187,51 @@ test("each RPC resolves current session location and aborted lookups cannot disp
 })
 
 test("live cross-session toasts deduplicate, validate ownership, do not navigate or replay", async () => {
-  type Event = { location: { directory: string }; data: { sessionID: string; commentID: string; sessionTitle: string } }
-  const listeners = new Map<string, (event: Event) => Promise<void> | void>()
+  type Listener = (event: unknown) => Promise<void> | void
+  const listeners = new Map<string, Listener>()
   const toasts: unknown[] = []
-  const changes: string[] = []
+  const changes: (string | undefined)[] = []
   let parentID: string | undefined
   let directory = "project"
   const session = () => ({ parentID, location: { directory }, title: "Another session" })
   let get = async () => session()
   const api = {
-    client: { session: { get: () => get() }, rpc: () => ({ events: { on: (name: string, callback: (event: Event) => void) => { listeners.set(name, callback); return () => { listeners.delete(name) } } } }) },
+    client: { session: { get: () => get() } },
+    data: { on: (name: string, callback: Listener) => { listeners.set(name, callback); return () => listeners.delete(name) } },
     ui: { toast: { show: (toast: unknown) => toasts.push(toast) }, router: { navigate: () => assert.fail("Toast must not navigate") } },
   } as unknown as Context
-  const seen = new Set<string>()
-  const stop = watchTeacher(api, id => changes.push(id), seen)
-  const event = (id: string): Event => ({ location: { directory: "project" }, data: { sessionID: "other-session", commentID: id, sessionTitle: "Fallback" } })
-  await Promise.all([listeners.get("corrected")!(event("one")), listeners.get("corrected")!(event("one"))])
+  const stop = watchTeacher(api, id => changes.push(id))
+  const corrected = (id: string) => listeners.get("rpc.english-teacher.corrected")!({ location: { directory: "project" }, data: { sessionID: "other-session", commentID: id, sessionTitle: "Fallback" } })
+  await Promise.all([corrected("one"), corrected("one")])
   assert.equal(toasts.length, 1)
   assert.match(JSON.stringify(toasts), /Another session.*\/english/)
   assert.doesNotMatch(JSON.stringify(toasts), /original|replacement/)
   parentID = "parent"
-  await listeners.get("corrected")!(event("child"))
+  await corrected("child")
   parentID = undefined
   directory = "moved"
-  await listeners.get("corrected")!(event("moved"))
+  await corrected("moved")
   assert.equal(toasts.length, 1)
   directory = "project"
-  listeners.get("changed")!(event("change"))
+  listeners.get("rpc.english-teacher.changed")!({ data: { sessionID: "other-session" } })
   assert.deepEqual(changes, ["other-session"])
   const late = deferred<ReturnType<typeof session>>()
   get = () => late.promise
-  const pending = listeners.get("corrected")!(event("late"))
-  stop()
+  const pending = corrected("late")
+  listeners.get("server.connected")!({})
+  assert.deepEqual(changes, ["other-session", undefined])
   late.resolve(session())
   await pending
   assert.equal(toasts.length, 1)
   get = async () => session()
-  const reconnected = watchTeacher(api, () => {}, seen)
+  await corrected("one")
   assert.equal(toasts.length, 1)
-  await listeners.get("corrected")!(event("one"))
-  assert.equal(toasts.length, 1)
-  await listeners.get("corrected")!(event("late"))
-  await listeners.get("corrected")!(event("moved"))
+  await corrected("late")
+  await corrected("moved")
   assert.equal(toasts.length, 3, "Only displayed notifications should be remembered across reconnects")
-  reconnected()
+  const final = corrected("disposed")
+  stop()
+  await final
+  assert.equal(toasts.length, 3)
+  assert.equal(listeners.size, 0)
 })

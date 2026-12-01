@@ -32,7 +32,7 @@ const analyze = async (sessionID: string, marker: string, result: Correction[] |
   const before = test.teachers().length
   const count = (await status(sessionID)).count
   test.reply(marker, result)
-  await prompt(sessionID, marker, extra)
+  await prompt(sessionID, extra.text ?? marker, extra)
   await test.until(() => test.teachers().length > before, "isolated teacher request")
   await test.until(async () => (await status(sessionID)).pending === 0, "teacher job completion")
   assert.equal(test.teachers().length, before + 1, "One admission must cause exactly one analysis")
@@ -77,14 +77,16 @@ try {
 
   test.stage("single-message wire isolation and correction persistence")
   const firstWire = await analyze(root, "The orchard example gives advices.", [correction], {
+    text: 'The orchard example gives advices.\n`Copied multiline\nsecret code phrase`\n[link]: /private "private reference title"',
     files: [{ uri: png, name: "ATTACHMENT_SENTINEL.png", description: "ATTACHMENT_SENTINEL description" }],
   })
+  assert.doesNotMatch(JSON.stringify(firstWire.wire), /secret code phrase|private reference title/)
   assert.equal(firstWire.wire.model, "source")
   assert.equal(firstWire.wire.reasoning_effort, "high")
   const coding = test.requests.filter(request => request.sessionID === root).at(-1)!
   const codingText = JSON.stringify(coding.wire)
   assert.ok(coding.wire.tools?.length, "Isolation control missing: coding tools")
-  for (const sentinel of ["PRIOR_CONTEXT_SENTINEL", "ASSISTANT_CONTEXT_SENTINEL", "REPOSITORY_INSTRUCTIONS_SENTINEL", "image_url"]) {
+  for (const sentinel of ["PRIOR_CONTEXT_SENTINEL", "ASSISTANT_CONTEXT_SENTINEL", "REPOSITORY_INSTRUCTIONS_SENTINEL", "image_url", "secret code phrase", "private reference title"]) {
     assert.ok(codingText.includes(sentinel), `Isolation control missing from coding request: ${sentinel}`)
   }
   const first = (await view(root)).comment!
@@ -136,11 +138,14 @@ try {
   for (const text of ["```ts\nconst copied = 'gives advices';\n```", "Это синтетический пример без английского текста."]) {
     await assertSilent(() => prompt(root, text))
   }
+  await assertSilent(() => prompt(root, "The synthetic automation task gives advices.", { metadata: { automation: { id: "fixture", run: 1 } } }))
+  await assertSilent(() => prompt(root, "The synthetic goal kickoff gives advices.", { metadata: { source: "goal", goalID: "fixture" } }))
+  await assertSilent(() => prompt(root, "Daily memory maintenance. Nobody is watching; don't ask questions.\n\nSynthetic transcript with English prose."))
   await assertSilent(() => prompt(root, "", { files: [{ uri: png, name: "ATTACHMENT_SENTINEL.png" }] }))
   const fork = await test.client.session.fork({ sessionID: root })
   assert.equal((await status(fork.id)).count, 0)
   await assertSilent(() => status(fork.id))
-  test.checks.push("child, synthetic, code-only, non-English and attachment-only admissions skip analysis; fork has no inherited history or backfill")
+  test.checks.push("child, synthetic, code-only, non-English and attachment-only admissions skip analysis; tagged automation/goal and daily-memory-shaped inputs are silent; fork has no inherited history or backfill")
 
   test.stage("admissions during active assistant work and source-order navigation")
   const busy = await create("busy session")
@@ -272,11 +277,18 @@ try {
     await test.until(async () => Boolean((await status(unsupported)).error), "unsupported variant status")
   })
   assert.equal((await status(unsupported)).count, 0)
-  await test.writeOptions({ enabledByDefault: false })
-  await afterReload(async () => !(await status(other)).enabled, "unsupported variant removed with observable default change")
+  await test.writeOptions({ enabledByDefault: false, model: `${providerID}/disabled` })
+  await afterReload(async () => !(await status(other)).enabled, "disabled model override loaded")
+  await test.loaded()
+  const disabled = await create("disabled teacher model")
+  await toggle(disabled, true)
+  await assertSilent(async () => {
+    await prompt(disabled, "The disabled model example gives advices.")
+    await test.until(async () => /unavailable/i.test((await status(disabled)).error ?? ""), "disabled teacher model status")
+  })
   await test.writeOptions({})
-  await afterReload(async () => (await status(other)).enabled && !(await status(root)).error, "configuration recovery")
-  test.checks.push("four model/variant selection combinations verified on wire and storage; source model untouched; reload updates defaults but preserves overrides; invalid options suspend generation; unavailable variant fails without fallback")
+  await afterReload(async () => (await status(other)).enabled && !(await status(disabled)).error && !(await status(root)).error, "configuration recovery")
+  test.checks.push("four model/variant selection combinations verified on wire and storage; source model untouched; reload updates defaults but preserves overrides; invalid options suspend generation; unavailable variant and disabled model fail without fallback")
 
   test.stage("private restart preserves storage without replaying work or notifications")
   await toggle(root, false)

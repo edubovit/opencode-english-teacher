@@ -36,6 +36,7 @@ export interface TeacherHost {
   workspaceID?: string
   session: (id: string) => Effect.Effect<SessionSnapshot | null, unknown>
   sourceModel: (session: SessionSnapshot) => Effect.Effect<ModelRef, unknown>
+  checkModel: (model: ModelRef) => Effect.Effect<void, unknown>
   instructions: () => Effect.Effect<string, unknown>
   generate: (prompt: string, model: ModelRef) => Effect.Effect<string, unknown>
   changed: (sessionID: string) => Effect.Effect<void, unknown>
@@ -93,7 +94,7 @@ export const createTeacher = Effect.fnUntraced(function* (
   const controls = new Set<Control>()
   const epochs = new Map<string, number>()
   const seen = new Map<string, Set<string>>()
-  const errors = new Map<string, { order: number; message: string }>()
+  const errors = new Map<string, { order: number; message: string | null }>()
   let active = true
   let observationError: string | null = null
   let maintenanceCursor: string | undefined
@@ -106,12 +107,9 @@ export const createTeacher = Effect.fnUntraced(function* (
   const live = (job: Job) => authorized(job.admission.sessionID, job.epoch) && job.valid && now() < job.deadline
   const controlLive = (control: Control) => authorized(control.sessionID, control.epoch) && control.valid && !observationError
   const pending = (id: string) => [...jobs].filter((job) => job.valid && !job.settled && job.admission.sessionID === id).length
-  const setError = (admission: Admission, message: string) => {
+  const setError = (admission: Admission, message: string | null) => {
     if ((errors.get(admission.sessionID)?.order ?? -1) <= admission.order)
       errors.set(admission.sessionID, { order: admission.order, message })
-  }
-  const clearError = (admission: Admission) => {
-    if ((errors.get(admission.sessionID)?.order ?? -1) <= admission.order) errors.delete(admission.sessionID)
   }
 
   const revoke = (sessionID?: string, ownership = false) => {
@@ -213,10 +211,11 @@ export const createTeacher = Effect.fnUntraced(function* (
     const { text, model } = decision
     yield* permits.withPermit(Effect.gen(function* () {
       if (!live(job)) return
-      const current = yield* withSession(admission.sessionID, Effect.succeed)
-      if (current.parentID || !live(job)) return
       const instructions = yield* host.instructions()
       if (!live(job)) return
+      if (options.model) yield* host.checkModel(model)
+      const current = yield* withSession(admission.sessionID, Effect.succeed)
+      if (current.parentID || !live(job)) return
       const output = yield* host.generate(makePrompt(text, instructions), model)
       if (!live(job)) return
       const corrections = parseCorrections(output, text)
@@ -224,7 +223,7 @@ export const createTeacher = Effect.fnUntraced(function* (
         const state = yield* store.state(admission.sessionID)
         if (!live(job) || session.parentID || !(state.enabled ?? options.enabledByDefault)) return
         if (corrections.length === 0) {
-          clearError(admission)
+          setError(admission, null)
           return
         }
         let prepared: SessionState | null = null
@@ -243,7 +242,7 @@ export const createTeacher = Effect.fnUntraced(function* (
           if (!live(job) || after.parentID) return
           job.settled = true
           yield* store.commit(prepared)
-          clearError(admission)
+          setError(admission, null)
           yield* restore(Effect.gen(function* () {
             const owner = yield* owned(admission.sessionID, job.epoch)
             if (!owner.parentID && !observationError)
@@ -340,13 +339,15 @@ export const createTeacher = Effect.fnUntraced(function* (
   })
 
   const deleted = Effect.fnUntraced(function* (sessionID: string) {
+    if (!active) return
     yield* interrupt(revoke(sessionID, true))
-    yield* serialized(sessionID, store.purge(sessionID))
+    yield* serialized(sessionID, Effect.suspend(() => active ? store.purge(sessionID) : Effect.void))
     seen.delete(sessionID)
     errors.delete(sessionID)
   })
 
   const moved = Effect.fnUntraced(function* (sessionID: string) {
+    if (!active) return
     yield* interrupt(revoke(sessionID, true))
     yield* changed(sessionID)
   })
@@ -368,7 +369,9 @@ export const createTeacher = Effect.fnUntraced(function* (
       const page = yield* store.owners(maintenanceCursor)
       for (const id of page.ids) {
         yield* serialized(id, Effect.gen(function* () {
-          if (!active || (yield* host.session(id))) return
+          if (!active) return
+          const captured = epoch(id)
+          if ((yield* host.session(id)) || !authorized(id, captured)) return
           yield* interrupt(revoke(id, true))
           yield* store.purge(id)
           seen.delete(id)

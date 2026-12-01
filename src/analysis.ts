@@ -18,25 +18,29 @@ export function safeText(text: string): string {
   return text.replace(/\r\n?/g, "\n").replace(controls, "")
 }
 
-function withoutHtmlCode(text: string): string {
-  const opening = /<(pre|code)\b[^<>]*>/giu
+function withoutCodeBlocks(text: string): string {
+  const opening = /^( {0,3}(?:(?:[-*+]|\d+[.)]) +)?)(`{3,}|~{3,})[^\n]*|<(pre|code)\b[^<>]*>/gimu
   let cursor = 0
   let result = ""
   let match: RegExpExecArray | null
   while ((match = opening.exec(text))) {
-    const closing = new RegExp(`</${match[1]}\\s*>`, "giu")
+    const fence = match[2]
+    const prefix = match[1] ?? ""
+    const closing = fence
+      ? new RegExp(`^ {0,${prefix.trim() ? prefix.length + 3 : 3}}${fence[0]}{${fence.length},}[^\\S\\n]*$`, "gmu")
+      : new RegExp(`</${match[3]}\\s*>`, "giu")
     closing.lastIndex = opening.lastIndex
     const end = closing.exec(text)
-    result += text.slice(cursor, match.index) + `\n\n${omitted}\n\n`
+    result += text.slice(cursor, match.index) + prefix + omitted
     cursor = end ? closing.lastIndex : text.length
     opening.lastIndex = cursor
   }
   return result + text.slice(cursor)
 }
 
-function withoutInlineCode(line: string): string {
-  if (!line.includes("`")) return line
-  const runs = Array.from(line.matchAll(/`+/g))
+function withoutInlineCode(paragraph: string): string {
+  if (!paragraph.includes("`")) return paragraph
+  const runs = Array.from(paragraph.matchAll(/`+/g))
   const next = new Map<number, number>()
   const close = new Map<number, number>()
   for (let i = runs.length - 1; i >= 0; i--) {
@@ -50,11 +54,41 @@ function withoutInlineCode(line: string): string {
   for (let i = 0; i < runs.length; i++) {
     const end = close.get(i)
     if (end === undefined) continue
-    result += line.slice(cursor, runs[i].index) + omitted
+    result += paragraph.slice(cursor, runs[i].index) + omitted
     cursor = runs[end].index + runs[end][0].length
     i = end
   }
-  return result + line.slice(cursor)
+  return result + paragraph.slice(cursor)
+}
+
+const listMarker = /^(\s*)(?:[-*+]|\d+[.)])\s+/u
+const reference = /^ {0,3}\[[^\[\]]+\]:[ \t]*\S/u
+const referenceTitle = /^\s*(?:"[^"]*"|'[^']*'|\([^()]*\))\s*$/u
+
+function proseLines(raw: string): string[] {
+  const lines = withoutCodeBlocks(safeText(raw)).split("\n")
+  const paragraphs: string[] = []
+  let paragraph: string[] = []
+  const flush = () => {
+    if (paragraph.length) paragraphs.push(withoutInlineCode(paragraph.join("\n")))
+    paragraph = []
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i]
+    if (reference.test(line)) {
+      flush()
+      paragraphs.push(omitted)
+      if (referenceTitle.test(lines[i + 1] ?? "")) i++
+    } else if (!line.trim() || line.trim() === omitted || /^\s*>|^ {0,3}#{1,6}(?:\s|$)/u.test(line) || quoteIntro.test(line)) {
+      flush()
+      paragraphs.push(withoutInlineCode(line))
+    } else {
+      if (listMarker.test(line)) flush()
+      paragraph.push(line)
+    }
+  }
+  flush()
+  return paragraphs.join("\n").split("\n")
 }
 
 export function prepareText(raw: string): string {
@@ -64,22 +98,16 @@ export function prepareText(raw: string): string {
       if (value !== null && typeof value === "object") return ""
     } catch {}
   }
-  const lines = withoutHtmlCode(safeText(raw)).split("\n")
+  const lines = proseLines(raw)
   const selected: string[] = []
   const lists: { indent: number; content: number }[] = []
-  let fence: { character: string; length: number } | undefined
   let copied = false
   let diff = false
   for (const [index, line] of lines.entries()) {
-    const fenceMatch = line.match(/^ {0,3}(`{3,}|~{3,})/u)
-    const marker = fenceMatch?.[1]
-    if (marker) {
-      if (!fence) fence = { character: marker[0], length: marker.length }
-      else if (marker[0] === fence.character && marker.length >= fence.length && !line.slice(fenceMatch![0].length).trim()) fence = undefined
+    if (line.trim() === omitted) {
       selected.push("")
       continue
     }
-    if (fence) continue
     if (!line.trim()) {
       copied = false
       diff = false
@@ -87,7 +115,7 @@ export function prepareText(raw: string): string {
       continue
     }
     const indentation = line.match(/^\s*/u)![0].replaceAll("\t", "    ").length
-    const list = line.match(/^(\s*)(?:[-*+]|\d+[.)])\s+/u)
+    const list = line.match(listMarker)
     if (list) {
       while (lists.length && lists.at(-1)!.indent >= indentation) lists.pop()
       lists.push({ indent: indentation, content: list[0].replaceAll("\t", "    ").length })
@@ -106,12 +134,8 @@ export function prepareText(raw: string): string {
       continue
     }
     const labels = line.replace(/!?\[([^\[\]\n]*)\]\([^\n()]*\)/gu, (_, label: string) => label === "omitted" ? omitted : label)
-    const prose = withoutInlineCode(labels).replace(technical, omitted)
-    if (!/\p{Script=Latin}/u.test(prose.replaceAll(omitted, ""))) {
-      selected.push("")
-      continue
-    }
-    selected.push(prose)
+    const prose = labels.replace(technical, omitted)
+    selected.push(/\p{Script=Latin}/u.test(prose.replaceAll(omitted, "")) ? prose : "")
   }
   return selected.join("\n").replace(/\n{3,}/g, "\n\n").trim()
 }

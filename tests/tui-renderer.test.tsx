@@ -9,7 +9,7 @@ import { Teacher, type TeacherUI } from "../src/ui/teacher.tsx"
 import { TeacherModel } from "../src/ui/model.ts"
 import { comment, deferred, fixture, type View } from "./tui-fixtures.ts"
 import plugin from "../tui.ts"
-import type { Context, Destination, KeymapLayer, Page, Route, SlotClaim } from "@opencode/plugin/tui/context"
+import type { Context, Destination, KeymapLayer, Page, Route } from "@opencode/plugin/tui/context"
 
 function themeFixture(mode: "dark" | "light" = "dark") {
   const primary = "#aaccff", muted = "#8899aa"
@@ -158,6 +158,31 @@ test("native modal mode blocks every teacher navigation and toggle without chang
   assert.match(view.frame(), /1\. "original newest/)
 })
 
+test("modified shortcuts never change analysis or navigate, and a held toggle does not reverse itself", async t => {
+  const view = await setup(t)
+  for (const sequence of ["\u001b[116;2u", "\u001b[116;9u", "\u001b[116;17u", "\u001b[5;2~"]) {
+    await view.key(sequence)
+    assert.equal(view.data.enabled, true)
+    assert.equal(view.model.state.view?.comment?.id, "newest")
+  }
+  await view.key("t")
+  assert.equal(view.data.enabled, false)
+  await view.key("\u001b[116;1:2u")
+  assert.equal(view.data.enabled, false)
+})
+
+test("shrinking the terminal keeps the selected history row visible without another keypress", async t => {
+  const view = await setup(t, 100, 32)
+  await view.key("l")
+  for (let i = 0; i < 8; i++) await view.key(KeyCodes.ARROW_DOWN)
+  const selected = view.model.state.page!.items[view.model.state.selected].id
+  view.screen.resize(40, 12)
+  await view.settle()
+  const list = view.screen.renderer.root.findDescendantById("english-list") as ScrollBoxRenderable
+  const row = view.screen.renderer.root.findDescendantById(`english-row-${selected}`) as BoxRenderable
+  assert.ok(row.y >= list.viewport.y && row.y + row.height <= list.viewport.y + list.viewport.height)
+})
+
 test("live resolved theme, Unicode and resize keep content and navigation usable", async t => {
   const view = await setup(t)
   const title = view.screen.renderer.root.findDescendantById("english-title") as TextRenderable
@@ -240,20 +265,25 @@ test("production unmount aborts pending request and revokes input mode", async t
   assert.notEqual(view.model.state.view?.comment?.id, "late")
 })
 
-test("public entrypoint renews same-client subscriptions and reopens latest without host remount", async t => {
+test("public entrypoint follows the host event bus across reconnect and reopens latest without remount", async t => {
   const f = fixture([comment("saved")])
   type Listener = (event: unknown) => void | Promise<void>
-  const listeners = new Map<string, Set<Listener>>()
-  const signals: AbortSignal[] = []
-  let page!: Page, slot!: SlotClaim<"app">, layer!: KeymapLayer
+  const listeners = new Map<string, Listener>()
+  let page!: Page, layer!: KeymapLayer
   let route: Route = { type: "session", sessionID: "session-a" }
   let destination: Destination | undefined
-  let mode = "base", reads = 0, toasts = 0, subscriptions = 0, stopped = 0
-  let connected!: () => void
+  let mode = "base", reads = 0, toasts = 0
   const api = {
     theme: themeFixture(),
     keymap: { layer: (factory: () => KeymapLayer) => { layer = factory() }, mode: { current: () => mode, push: (next: string) => { mode = next; return () => { mode = "base" } } } },
-    data: { on: (_: string, callback: () => void) => { connected = callback; return () => {} }, session: { get: () => ({ title: "Source session" }) } },
+    data: {
+      on: (name: string, callback: Listener) => {
+        assert.ok(!listeners.has(name))
+        listeners.set(name, callback)
+        return () => listeners.delete(name)
+      },
+      session: { get: () => ({ title: "Source session" }) },
+    },
     client: {
       session: { get: async () => ({ location: { directory: "source-location" } }) },
       rpc: () => ({
@@ -262,19 +292,10 @@ test("public entrypoint renews same-client subscriptions and reopens latest with
           reads++
           return f.remote.view(input, options.signal)
         },
-        events: { on: (name: string, callback: Listener, options: { signal: AbortSignal }) => {
-          subscriptions++
-          signals.push(options.signal)
-          const group = listeners.get(name) ?? new Set<Listener>()
-          listeners.set(name, group)
-          group.add(callback)
-          return () => { stopped++; group.delete(callback) }
-        } },
       }),
     },
     ui: {
       router: { register: (value: Page) => { page = value; return () => {} }, current: () => route, navigate: (value: Destination) => { destination = value } },
-      slot: (value: SlotClaim<"app">) => { slot = value; return () => {} },
       toast: { show: () => { toasts++ } },
     },
   } as unknown as Context
@@ -289,28 +310,22 @@ test("public entrypoint renews same-client subscriptions and reopens latest with
   assert.equal(command.bind, undefined)
   await command.run()
   assert.deepEqual(destination, { type: "plugin", name: "english", data: { sessionID: "session-a" } })
-  const screen = await testRender(() => <>{slot.render({})}{page.render({ data: { sessionID: "session-a" } })}</>, { width: 80, height: 20 })
+  const screen = await testRender(() => page.render({ data: { sessionID: "session-a" } }), { width: 80, height: 20 })
   t.after(() => screen.dispose())
   const settle = async () => { await new Promise(resolve => setTimeout(resolve, 30)); await screen.renderOnce(); await screen.renderOnce() }
   const corrected = async (commentID: string) => {
     const event = { location: { directory: "source-location" }, data: { sessionID: "session-a", sessionTitle: "Source session", commentID } }
-    for (const callback of listeners.get("corrected") ?? []) await callback(event)
+    await listeners.get("rpc.english-teacher.corrected")!(event)
   }
   await settle()
   assert.match(screen.captureCharFrame(), /original saved/)
-  assert.equal(subscriptions, 2)
   await corrected("before-disconnect")
   assert.equal(toasts, 1)
   const before = reads
   f.data.items.unshift(comment("missed-offline"))
-  for (const group of listeners.values()) group.clear()
+  const connected = () => listeners.get("server.connected")!({})
   connected()
   await settle()
-  assert.equal(subscriptions, 4)
-  assert.equal(stopped, 2)
-  assert.ok(signals.slice(0, 2).every(signal => signal.aborted))
-  assert.ok(signals.slice(2).every(signal => !signal.aborted))
-  assert.ok([...listeners.values()].every(group => group.size === 1))
   assert.ok(reads > before)
   assert.match(screen.captureCharFrame(), /original saved/)
   assert.match(screen.captureCharFrame(), /2\/2/)
@@ -321,13 +336,9 @@ test("public entrypoint renews same-client subscriptions and reopens latest with
   assert.equal(toasts, 2)
   connected()
   await settle()
-  assert.equal(subscriptions, 6)
-  assert.equal(stopped, 4)
-  assert.ok([...listeners.values()].every(group => group.size === 1))
   await corrected("after-reconnect")
   assert.equal(toasts, 2)
   await settle()
-  assert.equal(subscriptions, 6)
   const late = deferred<View>()
   const read = f.remote.view
   let pendingSignal: AbortSignal | undefined
@@ -338,7 +349,7 @@ test("public entrypoint renews same-client subscriptions and reopens latest with
     }
     return read(selection, signal)
   }
-  for (const callback of listeners.get("changed") ?? []) callback({ data: { sessionID: "session-a" } })
+  listeners.get("rpc.english-teacher.changed")!({ data: { sessionID: "session-a" } })
   await settle()
   assert.ok(pendingSignal)
   route = { type: "plugin", id: "opencode-english-teacher", name: "english", data: { sessionID: "session-a" } }
@@ -350,7 +361,6 @@ test("public entrypoint renews same-client subscriptions and reopens latest with
   late.resolve({ status: f.status(), comment: comment("saved"), position: 2, total: 2 })
   await settle()
   assert.match(screen.captureCharFrame(), /original missed-offline/)
-  assert.equal(subscriptions, 6)
   assert.equal(toasts, 2)
   assert.equal(mode, "english-teacher")
   route = { type: "home" }

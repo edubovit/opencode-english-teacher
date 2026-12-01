@@ -132,6 +132,21 @@ test("canceling a reserved middle operation never bypasses the current session o
   })))
 })
 
+test("an unsupported owner record cannot indefinitely block deletion cleanup for other owners", async () => {
+  await Effect.runPromise(Effect.gen(function* () {
+    const memory = memoryStorage()
+    const store = createStore(memory.storage)
+    memory.data.set("v1/owners/000", { version: 2, sessionID: "not-the-key" })
+    memory.data.set("v1/owners/001", { sessionID: "\ud800" })
+    for (let i = 1; i <= 30; i++) yield* store.setEnabled(`session-${i}`, false)
+    const first = yield* store.owners()
+    const second = yield* store.owners(first.next)
+    assert.equal(new Set([...first.ids, ...second.ids]).size, 30)
+    assert.ok(!first.ids.includes("not-the-key"))
+    assert.deepEqual(memory.data.get("v1/owners/000"), { version: 2, sessionID: "not-the-key" })
+  }))
+})
+
 test("abandoned prepared comments and settings remain recoverable across store instances", async () => {
   await Effect.runPromise(Effect.gen(function* () {
     const memory = memoryStorage()

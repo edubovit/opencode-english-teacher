@@ -57,6 +57,32 @@ test("inline code with shorter backtick runs does not expose its contents", () =
   assert.equal(prepareText("An unmatched ` tick before ``some code``."), "An unmatched ` tick before [omitted].")
 })
 
+test("filters multiline inline code within a paragraph, not across separate paragraphs", () => {
+  assert.equal(prepareText("I wrote `two words\nfrom code` today."), "I wrote [omitted] today.")
+  assert.equal(prepareText("``first line\n` still code `\nlast line``"), "")
+  const prose = "An unmatched ` here.\n\nNext paragraph has `another one."
+  assert.equal(prepareText(prose), prose)
+  assert.equal(prepareText("- Explain the literal ` character.\n- Run `draft notes` today."),
+    "- Explain the literal ` character.\n- Run [omitted] today.")
+  assert.equal(prepareText("I copied `first phrase\nINFO sample\nlast phrase` today."), "I copied [omitted] today.")
+})
+
+test("HTML and Markdown delimiters inside a code block do not change its extent", () => {
+  assert.equal(prepareText("```html\n<pre>\n```\nMy own sentence are here."), "My own sentence are here.")
+  assert.equal(prepareText("<pre>\n```text\n</pre>\nMy own sentence are here."), "My own sentence are here.")
+  assert.equal(prepareText("Copied from source:\n<pre>\n\nexample\n</pre>\nstill copied.\n\nMy own words."), "My own words.")
+  assert.equal(prepareText("- My question.\n  ```txt\n  Example.\n  ```\n    This continuation is mine."),
+    "- My question.\n\n    This continuation is mine.")
+  assert.equal(prepareText("- ```text\n  Draft notes.\n  ```\n- My question."), "- My question.")
+})
+
+test("reference link definitions are metadata, not authored prose", () => {
+  assert.equal(prepareText('My request are here.\n[api]: /internal/report "reference title"'), "My request are here.")
+  assert.equal(prepareText("Read [the guide]."), "Read [the guide].")
+  assert.equal(prepareText('[guide]:manual "Draft title"'), "")
+  assert.equal(prepareText('[guide]: /team/manual\n  "Draft title"\nMy own words.'), "My own words.")
+})
+
 test("removed source regions keep surrounding phrases separate", () => {
   assert.equal(prepareText("I has this\n> Some copied text\nthat works."), "I has this\n\nthat works.")
   assert.equal(prepareText("[This are not JSON]"), "[This are not JSON]")

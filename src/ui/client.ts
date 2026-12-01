@@ -39,34 +39,41 @@ export function displayText(value: string): string {
 }
 
 export function watchTeacher(
-  api: Pick<Context, "client" | "ui">,
-  changed: (sessionID: string) => void,
-  seen = new Set<string>(),
+  api: Pick<Context, "client" | "data" | "ui">,
+  changed: (sessionID?: string) => void,
 ): () => void {
-  const scope = new AbortController()
-  const client = api.client
-  const rpc = client.rpc(EnglishTeacher)
-  const changedOff = rpc.events.on("changed", event => {
-    if (!scope.signal.aborted) changed(event.data.sessionID)
-  }, { signal: scope.signal })
-  const correctedOff = rpc.events.on("corrected", async event => {
-    const { sessionID, commentID } = event.data
+  const seen = new Set<string>()
+  let scope = new AbortController()
+  const connectedOff = api.data.on("server.connected", () => {
+    scope.abort()
+    scope = new AbortController()
+    changed()
+  })
+  const changedOff = api.data.on(`rpc.${EnglishTeacher.id}.changed`, event => {
+    const input = EnglishTeacher.events.changed.schema.safeParse(event.data)
+    if (input.success) changed(input.data.sessionID)
+  })
+  const correctedOff = api.data.on(`rpc.${EnglishTeacher.id}.corrected`, async event => {
+    const input = EnglishTeacher.events.corrected.schema.safeParse(event.data)
+    if (!input.success) return
+    const { sessionID, commentID, sessionTitle } = input.data
     const key = JSON.stringify([sessionID, commentID])
     if (scope.signal.aborted || seen.has(key)) return
     const signal = AbortSignal.any([scope.signal, AbortSignal.timeout(15_000)])
-    const session = await client.session.get({ sessionID }, { signal }).catch(() => undefined)
+    const session = await api.client.session.get({ sessionID }, { signal }).catch(() => undefined)
     if (!session || signal.aborted || seen.has(key) || session.parentID || session.location.directory !== event.location.directory) return
     api.ui.toast.show({
-      title: `English teacher · ${displayText(session.title || event.data.sessionTitle || sessionID).slice(0, 80)}`,
+      title: `English teacher · ${displayText(session.title || sessionTitle || sessionID).slice(0, 80)}`,
       message: "New comment saved. Open this session and use /english.",
       sessionID,
       variant: "info",
       duration: 5000,
     })
     seen.add(key)
-  }, { signal: scope.signal })
+  })
   return () => {
     scope.abort()
+    connectedOff()
     changedOff()
     correctedOff()
   }

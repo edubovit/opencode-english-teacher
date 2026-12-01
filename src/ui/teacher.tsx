@@ -37,10 +37,11 @@ export function Teacher(props: { api: TeacherUI; model?: TeacherModel; title: st
     commentID()
     if (!isList() && body && !body.isDestroyed) body.scrollTo(0)
   })
-  createEffect(() => {
+  function revealSelected() {
     const id = selectedID()
     if (isList() && id && list && !list.isDestroyed) list.scrollChildIntoView(`english-row-${id}`)
-  })
+  }
+  createEffect(revealSelected)
 
   function back() {
     if (isList()) props.model?.back()
@@ -57,12 +58,13 @@ export function Teacher(props: { api: TeacherUI; model?: TeacherModel; title: st
     return parts.join(" · ")
   }
   useKeyboard(key => {
-    if (key.defaultPrevented || !ownsInput() || key.ctrl || key.meta || key.option) return
+    if (key.defaultPrevented || !ownsInput() || key.ctrl || key.meta || key.option || key.shift || key.super || key.hyper) return
     const model = props.model
     const name = key.name
     if (!["escape", "t", "l", "r", "pageup", "pagedown", "up", "down", "return"].includes(name)) return
     key.preventDefault()
     key.stopPropagation()
+    if (key.repeated && (name === "escape" || name === "t" || name === "return")) return
     if (name === "escape") return back()
     if (!model) return
     if (name === "t") void model.toggle()
@@ -102,7 +104,7 @@ export function Teacher(props: { api: TeacherUI; model?: TeacherModel; title: st
       </scrollbox>
     </>}>
       <text fg={props.api.theme.text.muted} height={1} flexShrink={0} truncate>{`Comments${state()?.page ? ` · page ${state()!.pageIndex + 1} · ${state()!.page!.total} saved` : ""}${state()?.listStale ? " · Updated: r refresh" : ""}${state()?.listLoading ? " · Loading…" : ""}`}</text>
-      <scrollbox id="english-list" ref={list} flexGrow={1} flexBasis={0} minHeight={0} scrollX={false} contentOptions={{ flexDirection: "column", paddingRight: 1 }} scrollbarOptions={{ trackOptions: { backgroundColor: props.api.theme.background.base, foregroundColor: props.api.theme.scrollbar.base } }}>
+      <scrollbox id="english-list" ref={list} onSizeChange={revealSelected} flexGrow={1} flexBasis={0} minHeight={0} scrollX={false} contentOptions={{ flexDirection: "column", paddingRight: 1 }} scrollbarOptions={{ trackOptions: { backgroundColor: props.api.theme.background.base, foregroundColor: props.api.theme.scrollbar.base } }}>
         <Show when={state()?.page?.items.length} fallback={<text fg={props.api.theme.text.muted}>{state()?.listLoading ? "Loading history…" : state()?.listError ? "History is unavailable." : "No comments yet."}</text>}>
           <For each={state()?.page?.items}>{(item, index) => <box id={`english-row-${item.id}`} flexShrink={0} flexDirection="column" backgroundColor={index() === state()?.selected ? props.api.theme.background.formfield.selected : props.api.theme.background.base}>
             <text fg={index() === state()?.selected ? props.api.theme.text.formfield.focused : props.api.theme.text.base} maxHeight={2} wrapMode="word">{`${index() === state()?.selected ? "›" : " "} ${displayText(item.preview)}`}</text>
