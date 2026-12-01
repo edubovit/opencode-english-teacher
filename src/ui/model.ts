@@ -13,10 +13,17 @@ export interface TeacherState {
   pageIndex: number
   selected: number
   listStale: boolean
+  deleted?: boolean
+}
+
+const initialState: TeacherState = { mode: "comment", loading: false, toggling: false, listLoading: false, pageIndex: 0, selected: 0, listStale: false }
+
+function unavailable(error: unknown) {
+  return typeof error === "object" && error !== null && "type" in error && error.type === "unavailable"
 }
 
 export class TeacherModel {
-  state: TeacherState = { mode: "comment", loading: false, toggling: false, listLoading: false, pageIndex: 0, selected: 0, listStale: false }
+  state = { ...initialState }
   private scope = new AbortController()
   private readers = new Set<(state: TeacherState) => void>()
   private refreshQueued = false
@@ -31,10 +38,41 @@ export class TeacherModel {
     return () => { this.readers.delete(listener) }
   }
 
-  private update(patch: Partial<TeacherState>) {
+  private publish(state: TeacherState) {
     if (this.scope.signal.aborted) return
-    this.state = { ...this.state, ...patch }
-    this.readers.forEach(listener => listener(this.state))
+    this.state = state
+    this.readers.forEach(listener => listener(state))
+  }
+
+  private update(patch: Partial<TeacherState>) {
+    this.publish({ ...this.state, ...patch })
+  }
+
+  private reset(error?: string, deleted = false) {
+    this.scope.abort()
+    this.scope = new AbortController()
+    this.pageRequest = undefined
+    this.cursors = [undefined]
+    this.refreshQueued = false
+    this.changes = 0
+    const mode = deleted ? "comment" : this.state.mode
+    this.publish({ ...initialState, mode, error, listError: mode === "list" ? error : undefined, deleted })
+  }
+
+  deleted() {
+    if (this.scope.signal.aborted) return
+    this.reset("The source session was deleted.", true)
+    this.dispose()
+  }
+
+  async reconnect(): Promise<void> {
+    if (this.scope.signal.aborted) return
+    this.reset()
+    await Promise.all([this.refresh(), this.loadPage(0)])
+  }
+
+  private knownTotal() {
+    return Math.max(this.state.view?.total ?? 0, this.state.page?.total ?? 0)
   }
 
   async refresh() {
@@ -60,17 +98,24 @@ export class TeacherModel {
   }
 
   private async load(selection: Selection) {
-    if (this.scope.signal.aborted || this.state.loading || this.state.toggling) return
+    const { signal } = this.scope
+    if (signal.aborted || this.state.loading || this.state.toggling) return
+    const total = this.knownTotal()
     this.update({ loading: true, error: undefined })
+    let view: View
     try {
-      const view = await this.remote.view(selection, this.scope.signal)
-      this.update({ view })
-    } catch {
-      this.update({ error: "Could not load comments. Press r to retry; check the server plugin and connection." })
-    } finally {
-      this.update({ loading: false })
-      this.flush()
+      view = await this.remote.view(selection, signal)
+    } catch (error) {
+      if (signal.aborted) return
+      if (selection.direction && unavailable(error)) return this.reconnect()
+      this.reset("Could not load comments. Press r to retry; check the server plugin and connection.")
+      return
     }
+    if (signal.aborted) return
+    const lostSelection = selection.id !== undefined && !selection.direction && view.comment?.id !== selection.id
+    if (view.total < total || lostSelection) return this.reconnect()
+    this.update({ view, loading: false })
+    this.flush()
   }
 
   async navigate(direction: "older" | "newer") {
@@ -81,18 +126,22 @@ export class TeacherModel {
   }
 
   async toggle() {
-    const status = this.state.view?.status
-    if (!status?.eligible || this.state.loading || this.state.toggling || this.scope.signal.aborted) return
+    const { signal } = this.scope
+    const view = this.state.view
+    if (!view?.status.eligible || this.state.loading || this.state.toggling || signal.aborted) return
+    const total = this.knownTotal()
     this.update({ toggling: true, error: undefined })
+    let status: View["status"]
     try {
-      const result = await this.remote.setEnabled(!status.enabled, this.scope.signal)
-      if (this.state.view) this.update({ view: { ...this.state.view, status: result } })
+      status = await this.remote.setEnabled(!view.status.enabled, signal)
     } catch {
-      this.update({ error: "Could not change analysis. Press r to reload the server-owned setting." })
-    } finally {
-      this.update({ toggling: false })
-      this.flush()
+      if (!signal.aborted) this.reset("Could not change analysis. Press r to reload the server-owned setting.")
+      return
     }
+    if (signal.aborted) return
+    if (status.count < total) return this.reconnect()
+    this.update({ view: { ...view, status }, toggling: false })
+    this.flush()
   }
 
   async openList() {
@@ -116,16 +165,21 @@ export class TeacherModel {
     this.pageRequest?.abort()
     const request = new AbortController()
     this.pageRequest = request
+    const signal = AbortSignal.any([request.signal, this.scope.signal])
     const changes = this.changes
+    const total = this.knownTotal()
     this.update({ listLoading: true, listError: undefined })
     try {
-      const page = await this.remote.list(this.cursors[index], AbortSignal.any([request.signal, this.scope.signal]))
-      if (request.signal.aborted || this.scope.signal.aborted) return
+      const page = await this.remote.list(this.cursors[index], signal)
+      if (signal.aborted) return
+      if (page.total < total) return this.reconnect()
       const preserved = selectedID ? page.items.findIndex(item => item.id === selectedID) : -1
       this.cursors.length = index + 1
       this.update({ page, pageIndex: index, selected: preserved >= 0 ? preserved : last ? Math.max(0, page.items.length - 1) : 0, listStale: this.changes !== changes })
-    } catch {
-      if (!request.signal.aborted) this.update({ listError: "Could not load history. Press r to retry." })
+    } catch (error) {
+      if (signal.aborted) return
+      if (index > 0 && unavailable(error)) return this.reconnect()
+      this.reset("Could not load the comment list. Press r to retry.")
     } finally {
       if (this.pageRequest === request) {
         this.pageRequest = undefined

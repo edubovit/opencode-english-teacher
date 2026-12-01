@@ -8,6 +8,7 @@ import { DEFAULT_TEACHER_PROMPT } from "../src/analysis.ts"
 export function memoryStorage() {
   const data = new Map<string, Schema.Json>()
   const reads: string[] = []
+  const writes: { key: string; value: Schema.Json }[] = []
   const scans: { prefix: string; limit?: number }[] = []
   let beforeSet: ((key: string, value: Schema.Json) => void) | undefined
   const storage: Storage = {
@@ -16,6 +17,7 @@ export function memoryStorage() {
       return structuredClone(data.get(key))
     }),
     set: (key, value) => Effect.sync(() => {
+      writes.push({ key, value: structuredClone(value) })
       beforeSet?.(key, value)
       data.set(key, structuredClone(value))
     }),
@@ -30,7 +32,7 @@ export function memoryStorage() {
       }
     }),
   }
-  return { storage, data, reads, scans, onSet: (callback?: typeof beforeSet) => { beforeSet = callback } }
+  return { storage, data, reads, writes, scans, onSet: (callback?: typeof beforeSet) => { beforeSet = callback } }
 }
 
 export const model = { providerID: "test", id: "teacher", variant: "low" }

@@ -13,10 +13,6 @@ export default Plugin.define({
     const views = new Map<TeacherModel, string>()
     const [opening, setOpening] = createSignal(1)
     let disposed = false
-    const refresh = (sessionID?: string) => {
-      if (disposed) return
-      for (const [model, id] of views) if (!sessionID || id === sessionID) model.changed()
-    }
     const routeOff = api.ui.router.register({
       name: PAGE,
       render: ({ data }) => <Show keyed when={opening()}>{(_generation) => {
@@ -27,11 +23,15 @@ export default Plugin.define({
           onCleanup(() => { views.delete(model); model.dispose() })
         }
         return <Teacher api={api} model={model} title={sessionID ? api.data.session.get(sessionID)?.title || sessionID : ""} close={() => {
-          if (!disposed) api.ui.router.navigate(sessionID ? { type: "session", sessionID } : { type: "home" })
+          if (!disposed) api.ui.router.navigate(sessionID && !model?.state.deleted ? { type: "session", sessionID } : { type: "home" })
         }} />
       }}</Show>,
     })
-    const stopWatching = watchTeacher(api, refresh)
+    const stopWatching = watchTeacher(api, {
+      changed(sessionID) { for (const [model, id] of views) if (id === sessionID) model.changed() },
+      deleted(sessionID) { for (const [model, id] of views) if (id === sessionID) model.deleted() },
+      reconnected() { for (const model of views.keys()) void model.reconnect() },
+    })
     api.keymap.layer(() => ({
       mode: "global",
       commands: [{

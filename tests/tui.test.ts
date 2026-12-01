@@ -125,20 +125,155 @@ test("a change during a history request keeps the returned snapshot marked stale
   model.dispose()
 })
 
-test("a failed history refresh keeps the current page and its previous-page cursor", async () => {
-  const { remote } = fixture(Array.from({ length: 45 }, (_, i) => comment(`item-${i}`)))
+test("reconnect forgets all anchors, queued refreshes and snapshots before fresh replies", async () => {
+  const { data, remote, status } = fixture(Array.from({ length: 45 }, (_, i) => comment(`item-${i}`)))
   const model = new TeacherModel(remote)
+  await model.refresh()
+  await model.navigate("older")
   await model.openList()
   await model.page("older")
+  await model.select(2)
+  const before = model.state
+  const oldView = deferred<View>(), oldPage = deferred<CommentList>()
+  const signals: AbortSignal[] = []
+  remote.view = ({ id }, signal) => { assert.equal(id, "item-1"); signals.push(signal); return oldView.promise }
+  remote.list = (cursor, signal) => { assert.equal(cursor, before.page!.next); signals.push(signal); return oldPage.promise }
+  const refreshing = model.refresh(), paging = model.page("older")
+  model.changed()
+  assert.equal(signals.length, 2)
+
+  data.items = []
+  const freshView = deferred<View>(), freshPage = deferred<CommentList>()
+  let reads = 0, lists = 0
+  remote.view = (selection) => { reads++; assert.deepEqual(selection, {}); return freshView.promise }
+  remote.list = (cursor) => { lists++; assert.equal(cursor, undefined); return freshPage.promise }
+  const reconnect = model.reconnect()
+  const waiting = model.state
+  assert.ok(signals.every(signal => signal.aborted))
+  assert.equal(waiting.mode, "list")
+  assert.equal(waiting.view, undefined)
+  assert.equal(waiting.page, undefined)
+  assert.equal(waiting.pageIndex, 0)
+  assert.equal(waiting.selected, 0)
+  assert.equal(waiting.listStale, false)
+  oldPage.resolve(before.page!)
+  await paging
+  assert.equal(model.state, waiting)
+  assert.equal(waiting.listLoading, true)
+
+  freshView.resolve({ status: status(), comment: null, position: 0, total: 0 })
+  freshPage.resolve({ items: [], next: null, total: 0 })
+  await reconnect
+  oldView.resolve(before.view!)
+  await refreshing
+  assert.equal(model.state.view?.comment, null)
+  assert.equal(model.state.view?.status.count, 0)
+  assert.deepEqual(model.state.page, { items: [], next: null, total: 0 })
+  await model.page("newer")
   await model.page("older")
-  const list = remote.list
+  assert.equal(reads, 1)
+  assert.equal(lists, 1)
+  model.dispose()
+})
+
+test("a toggle from before reconnect cannot acknowledge an old setting or overwrite an outage", async () => {
+  const { remote, status } = fixture()
+  const model = new TeacherModel(remote)
+  await model.refresh()
+  await model.openList()
+  const toggle = deferred<ReturnType<typeof status>>()
+  let signal!: AbortSignal
+  remote.setEnabled = (_, request) => { signal = request; return toggle.promise }
+  const pending = model.toggle()
+  model.changed()
+  remote.list = remote.view = async () => { throw Error("offline") }
+  await model.reconnect()
+  assert.equal(signal.aborted, true)
+  toggle.resolve({ ...status(), enabled: false })
+  await pending
+  assert.equal(model.state.view, undefined)
+  assert.equal(model.state.page, undefined)
+  assert.equal(model.state.toggling, false)
+  assert.match(model.state.error!, /Could not load/)
+  assert.doesNotMatch(model.state.error!, /offline/)
+  model.dispose()
+})
+
+test("a missing selected comment drops even a hidden cached page before the list reopens", async () => {
+  const { data, remote } = fixture()
+  const model = new TeacherModel(remote)
+  await model.refresh()
+  await model.openList()
+  await model.select(1)
+  await model.openSelected()
+  assert.equal(model.state.view?.comment?.id, "older")
+  data.items = [comment("replacement-newest"), comment("replacement-older")]
+  await model.refresh()
+  const refreshed = model.state
+  assert.equal(refreshed.view?.comment?.id, "replacement-newest")
+  assert.equal(refreshed.page, undefined)
+  await model.openList()
+  assert.equal(model.state.page?.items[model.state.selected].id, "replacement-newest")
+  model.dispose()
+})
+
+for (const direction of ["older", "newer"] as const) test(`a missing ${direction} anchor discards the cached list even at the same total`, async () => {
+  const { data, remote } = fixture([comment("a"), comment("b")])
+  const model = new TeacherModel(remote)
+  await model.refresh()
+  await model.openList()
+  model.back()
+  if (direction === "newer") await model.navigate("older")
+  const anchor = model.state.view!.comment!.id
+  data.items = [comment("c"), comment("d")]
+  const selections: unknown[] = []
+  const view = remote.view
+  remote.view = (selection, signal) => { selections.push(selection); return view(selection, signal) }
+  await model.navigate(direction)
+  assert.deepEqual(selections, [{ id: anchor, direction }, {}])
+  assert.equal(model.state.view?.comment?.id, "c")
+  const reset = model.state
+  assert.equal(reset.page, undefined)
+  await model.openList()
+  assert.deepEqual(model.state.page?.items.map(item => item.id), ["c", "d"])
+  model.dispose()
+})
+
+test("directional recovery does not retry a failing latest read, or retry a transport error", async () => {
+  for (const failure of [{ type: "unavailable", message: "Unavailable", data: null }, Error("offline")]) {
+    const { remote } = fixture()
+    const model = new TeacherModel(remote)
+    await model.refresh()
+    await model.openList()
+    model.back()
+    const selections: unknown[] = []
+    remote.view = async (selection) => { selections.push(selection); throw failure }
+    await model.navigate("older")
+    assert.deepEqual(selections, [{ id: "newest", direction: "older" }, ...(failure instanceof Error ? [] : [{}])])
+    assert.match(model.state.error!, /Could not load comments/)
+    assert.equal(model.state.view, undefined)
+    assert.equal(model.state.page, undefined)
+    model.dispose()
+  }
+})
+
+test("an expired list cursor restarts from page one; a failed read never offers cached rows", async () => {
+  const { data, remote } = fixture(Array.from({ length: 45 }, (_, i) => comment(`item-${i}`)))
+  const model = new TeacherModel(remote)
+  await model.refresh()
+  await model.openList()
+  await model.page("older")
+  data.items = [comment("fresh")]
+  await model.page("older")
+  assert.equal(model.state.mode, "list")
+  assert.equal(model.state.pageIndex, 0)
+  assert.equal(model.state.page?.items[model.state.selected].id, "fresh")
+  assert.equal(model.state.view?.comment?.id, "fresh")
   remote.list = async () => { throw Error("offline") }
   await model.refreshList()
-  assert.equal(model.state.pageIndex, 2)
-  remote.list = list
-  await model.page("newer")
-  assert.equal(model.state.pageIndex, 1)
-  assert.equal(model.state.page?.items[0].id, "item-20")
+  assert.equal(model.state.page, undefined)
+  assert.equal(model.state.view, undefined)
+  assert.match(model.state.listError!, /Could not load the comment list/)
   model.dispose()
 })
 
@@ -190,22 +325,29 @@ test("live cross-session toasts deduplicate, validate ownership, do not navigate
   type Listener = (event: unknown) => Promise<void> | void
   const listeners = new Map<string, Listener>()
   const toasts: unknown[] = []
-  const changes: (string | undefined)[] = []
+  const changes: string[] = []
+  const deletions: string[] = []
+  let connections = 0
   let parentID: string | undefined
   let directory = "project"
   const session = () => ({ parentID, location: { directory }, title: "Another session" })
   let get = async () => session()
+  const lookups = new Map<string, AbortSignal>()
   const api = {
-    client: { session: { get: () => get() } },
+    client: { session: { get: ({ sessionID }: { sessionID: string }, { signal }: { signal: AbortSignal }) => { lookups.set(sessionID, signal); return get() } } },
     data: { on: (name: string, callback: Listener) => { listeners.set(name, callback); return () => listeners.delete(name) } },
     ui: { toast: { show: (toast: unknown) => toasts.push(toast) }, router: { navigate: () => assert.fail("Toast must not navigate") } },
   } as unknown as Context
-  const stop = watchTeacher(api, id => changes.push(id))
-  const corrected = (id: string) => listeners.get("rpc.english-teacher.corrected")!({ location: { directory: "project" }, data: { sessionID: "other-session", commentID: id, sessionTitle: "Fallback" } })
+  const stop = watchTeacher(api, {
+    changed: id => changes.push(id),
+    deleted: id => deletions.push(id),
+    reconnected: () => { connections++ },
+  })
+  const corrected = (id: string, sessionID = "other-session") => listeners.get("rpc.english-teacher.corrected")!({ location: { directory: "project" }, data: { sessionID, commentID: id, sessionTitle: "Fallback" } })
   await Promise.all([corrected("one"), corrected("one")])
   assert.equal(toasts.length, 1)
-  assert.match(JSON.stringify(toasts), /Another session.*\/english/)
-  assert.doesNotMatch(JSON.stringify(toasts), /original|replacement/)
+  assert.match(JSON.stringify(toasts), /Another session.*New comment available\..*\/english/)
+  assert.doesNotMatch(JSON.stringify(toasts), /original|replacement|saved/i)
   parentID = "parent"
   await corrected("child")
   parentID = undefined
@@ -219,7 +361,8 @@ test("live cross-session toasts deduplicate, validate ownership, do not navigate
   get = () => late.promise
   const pending = corrected("late")
   listeners.get("server.connected")!({})
-  assert.deepEqual(changes, ["other-session", undefined])
+  assert.deepEqual(changes, ["other-session"])
+  assert.equal(connections, 1)
   late.resolve(session())
   await pending
   assert.equal(toasts.length, 1)
@@ -229,9 +372,20 @@ test("live cross-session toasts deduplicate, validate ownership, do not navigate
   await corrected("late")
   await corrected("moved")
   assert.equal(toasts.length, 3, "Only displayed notifications should be remembered across reconnects")
+  const lookup = deferred<ReturnType<typeof session>>()
+  get = () => lookup.promise
+  const both = [corrected("new", "deleted-session"), corrected("new", "other-session")]
+  listeners.get("session.deleted")!({ data: { sessionID: "deleted-session" } })
+  assert.deepEqual(deletions, ["deleted-session"])
+  assert.equal(lookups.get("deleted-session")?.aborted, true)
+  assert.equal(lookups.get("other-session")?.aborted, false)
+  lookup.resolve(session())
+  await Promise.all(both)
+  assert.equal(toasts.length, 4)
+  assert.match(JSON.stringify(toasts.at(-1)), /"sessionID":"other-session"/)
   const final = corrected("disposed")
   stop()
   await final
-  assert.equal(toasts.length, 3)
+  assert.equal(toasts.length, 4)
   assert.equal(listeners.size, 0)
 })

@@ -2,7 +2,8 @@ import { Cause, Clock, Effect, Exit, Fiber, Scope, Semaphore } from "effect"
 import { AnalysisError, makePrompt, parseCorrections, prepareText, previewText } from "./analysis.ts"
 import { selectModel, type Options } from "./config.ts"
 import { PROTOCOL_VERSION, type ModelRef, type Status } from "./contracts.ts"
-import { reserveSession, serialized, StoreError, type SessionState, type Store } from "./storage.ts"
+import { History } from "./history.ts"
+import { StoreError, type SessionState, type Store } from "./storage.ts"
 import { PromptFileError } from "./prompt-file.ts"
 
 export const CONCURRENCY = 2
@@ -57,7 +58,7 @@ interface Job {
   valid: boolean
   epoch: number
   settled: boolean
-  decision: ReturnType<typeof reserveSession>
+  decision: ReturnType<Store["reserveSession"]>
   fiber?: Fiber.Fiber<void, never>
 }
 
@@ -69,7 +70,8 @@ interface Control {
   fiber?: Fiber.Fiber<Status, unknown>
 }
 
-interface Limits {
+interface Runtime {
+  history?: History
   concurrency?: number
   queued?: number
   deadline?: number
@@ -81,14 +83,16 @@ export const createTeacher = Effect.fnUntraced(function* (
   store: Store,
   options: Options | null,
   configError: string | null = null,
-  limits: Limits = {},
+  runtime: Runtime = {},
 ) {
   const scope = yield* Scope.make("parallel")
   const clock = yield* Clock.Clock
-  const concurrency = limits.concurrency ?? CONCURRENCY
-  const queued = limits.queued ?? MAX_QUEUED
-  const deadline = limits.deadline ?? DEADLINE_MS
-  const now = limits.now ?? (() => clock.currentTimeMillisUnsafe())
+  const history = runtime.history ?? new History()
+  const { reserveSession, serialized } = store
+  const concurrency = runtime.concurrency ?? CONCURRENCY
+  const queued = runtime.queued ?? MAX_QUEUED
+  const deadline = runtime.deadline ?? DEADLINE_MS
+  const now = runtime.now ?? (() => clock.currentTimeMillisUnsafe())
   const permits = Semaphore.makeUnsafe(concurrency)
   const jobs = new Set<Job>()
   const controls = new Set<Control>()
@@ -98,6 +102,7 @@ export const createTeacher = Effect.fnUntraced(function* (
   let active = true
   let observationError: string | null = null
   let maintenanceCursor: string | undefined
+  let historyOwners: IterableIterator<string> | undefined
 
   const changed = (id: string) => host.changed(id).pipe(Effect.catchCause(() => Effect.void))
   const sameLocation = (location: { directory: string; workspaceID?: string }) =>
@@ -111,13 +116,20 @@ export const createTeacher = Effect.fnUntraced(function* (
     if ((errors.get(admission.sessionID)?.order ?? -1) <= admission.order)
       errors.set(admission.sessionID, { order: admission.order, message })
   }
+  const forget = Effect.fnUntraced(function* (id: string) {
+    const hadComments = history.count(id) > 0
+    history.clear(id)
+    seen.delete(id)
+    errors.delete(id)
+    if (hadComments) yield* changed(id).pipe(Effect.forkIn(scope))
+    yield* store.purge(id)
+  })
 
   const revoke = (sessionID?: string, ownership = false) => {
     if (ownership && sessionID !== undefined) epochs.set(sessionID, epoch(sessionID) + 1)
     const fibers: Fiber.Fiber<unknown, unknown>[] = []
     for (const job of jobs) {
       if (sessionID !== undefined && job.admission.sessionID !== sessionID) continue
-      if (job.settled) continue
       job.valid = false
       if (job.fiber) fibers.push(job.fiber)
     }
@@ -131,15 +143,14 @@ export const createTeacher = Effect.fnUntraced(function* (
   }
 
   const interrupt = (fibers: Fiber.Fiber<unknown, unknown>[]) =>
-    fibers.length ? Fiber.interruptAll(fibers).pipe(Effect.forkIn(scope), Effect.asVoid) : Effect.void
+    fibers.length ? Fiber.interruptAll(fibers).pipe(Effect.forkIn(scope, { startImmediately: true }), Effect.asVoid) : Effect.void
 
   const owned = Effect.fnUntraced(function* (id: string, captured: number) {
     if (!authorized(id, captured)) return yield* Effect.fail(new Unavailable())
     const session = yield* host.session(id)
     if (!authorized(id, captured)) return yield* Effect.fail(new Unavailable())
     if (!session) {
-      yield* interrupt(revoke(id, true))
-      yield* store.purge(id)
+      yield* Effect.uninterruptible(interrupt(revoke(id, true)).pipe(Effect.andThen(() => forget(id))))
       return yield* Effect.fail(new Unavailable("The source session was deleted."))
     }
     if (!sameLocation(session)) {
@@ -159,7 +170,7 @@ export const createTeacher = Effect.fnUntraced(function* (
       eligible,
       overridden: state.enabled !== undefined,
       pending: pending(session.id),
-      count: state.count,
+      count: history.count(session.id),
       error: configError ?? observationError ?? errors.get(session.id)?.message ?? null,
     }
   })
@@ -209,7 +220,7 @@ export const createTeacher = Effect.fnUntraced(function* (
     }))
     if (!decision || !live(job) || !options) return
     const { text, model } = decision
-    yield* permits.withPermit(Effect.gen(function* () {
+    const published = yield* permits.withPermit(Effect.gen(function* () {
       if (!live(job)) return
       const instructions = yield* host.instructions()
       if (!live(job)) return
@@ -219,40 +230,33 @@ export const createTeacher = Effect.fnUntraced(function* (
       const output = yield* host.generate(makePrompt(text, instructions), model)
       if (!live(job)) return
       const corrections = parseCorrections(output, text)
-      yield* withSession(admission.sessionID, (session) => Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
+      return yield* withSession(admission.sessionID, (session) => Effect.gen(function* () {
         const state = yield* store.state(admission.sessionID)
         if (!live(job) || session.parentID || !(state.enabled ?? options.enabledByDefault)) return
-        if (corrections.length === 0) {
-          setError(admission, null)
-          return
-        }
-        let prepared: SessionState | null = null
-        yield* Effect.gen(function* () {
-          prepared = yield* store.prepare({
-            id: admission.id,
-            sessionID: admission.sessionID,
-            preview: previewText(text),
-            sourceTime: admission.sourceTime,
-            completedAt: now(),
-            model,
-            corrections,
-          }, admission.order, () => live(job))
-          if (!prepared || !live(job)) return
-          const after = yield* restore(owned(admission.sessionID, job.epoch))
-          if (!live(job) || after.parentID) return
-          job.settled = true
-          yield* store.commit(prepared)
-          setError(admission, null)
-          yield* restore(Effect.gen(function* () {
-            const owner = yield* owned(admission.sessionID, job.epoch)
-            if (!owner.parentID && !observationError)
-              yield* host.corrected(admission.sessionID, admission.id, owner.title || "Untitled session")
-          })).pipe(Effect.catchCause(() => Effect.void))
-        }).pipe(Effect.ensuring(Effect.suspend(() => prepared && !job.settled
-          ? store.rollback(admission.sessionID).pipe(Effect.orDie)
-          : Effect.void)))
-      })))
+        const owner = yield* owned(admission.sessionID, job.epoch)
+        if (owner.parentID || !live(job)) return
+        job.settled = true
+        setError(admission, null)
+        if (!corrections.length) return
+        return history.add({
+          id: admission.id,
+          sessionID: admission.sessionID,
+          preview: previewText(text),
+          sourceTime: admission.sourceTime,
+          completedAt: now(),
+          model,
+          corrections,
+        }, admission.order)
+      }))
     }))
+    if (published && live(job)) {
+      yield* withSession(admission.sessionID, Effect.succeed).pipe(
+        Effect.flatMap(owner => live(job) && !owner.parentID
+          ? host.corrected(admission.sessionID, admission.id, owner.title || "Untitled session")
+          : Effect.void),
+        Effect.catchCause(() => Effect.void),
+      )
+    }
   })
 
   const admit = Effect.fnUntraced(function* (admission: Admission) {
@@ -262,7 +266,7 @@ export const createTeacher = Effect.fnUntraced(function* (
       admissions = new Set()
       seen.set(admission.sessionID, admissions)
     }
-    if (admissions.has(admission.id)) return
+    if (admissions.has(admission.id) || history.has(admission.sessionID, admission.id)) return
     admissions.add(admission.id)
     if ((admission.sourceLength ?? admission.text.length) > MAX_INPUT) {
       yield* rejectAdmission(admission, `English analysis skipped: the message exceeds ${MAX_INPUT.toLocaleString("en-US")} characters.`)
@@ -341,9 +345,7 @@ export const createTeacher = Effect.fnUntraced(function* (
   const deleted = Effect.fnUntraced(function* (sessionID: string) {
     if (!active) return
     yield* interrupt(revoke(sessionID, true))
-    yield* serialized(sessionID, Effect.suspend(() => active ? store.purge(sessionID) : Effect.void))
-    seen.delete(sessionID)
-    errors.delete(sessionID)
+    yield* serialized(sessionID, Effect.suspend(() => active ? forget(sessionID) : Effect.void))
   })
 
   const moved = Effect.fnUntraced(function* (sessionID: string) {
@@ -366,16 +368,26 @@ export const createTeacher = Effect.fnUntraced(function* (
     stop,
     maintain: Effect.gen(function* () {
       if (!active) return
-      const page = yield* store.owners(maintenanceCursor)
-      for (const id of page.ids) {
+      const page = yield* store.owners(maintenanceCursor).pipe(
+        Effect.catch(() => Effect.succeed({ ids: [] as string[], next: maintenanceCursor })),
+      )
+      const ids = new Set(page.ids)
+      historyOwners ??= history.sessionIDs()
+      for (let i = 0; i < 25; i++) {
+        const next = historyOwners.next()
+        if (next.done) {
+          historyOwners = undefined
+          break
+        }
+        ids.add(next.value)
+      }
+      for (const id of ids) {
         yield* serialized(id, Effect.gen(function* () {
           if (!active) return
           const captured = epoch(id)
           if ((yield* host.session(id)) || !authorized(id, captured)) return
           yield* interrupt(revoke(id, true))
-          yield* store.purge(id)
-          seen.delete(id)
-          errors.delete(id)
+          yield* forget(id)
         })).pipe(Effect.catchCause(() => Effect.void))
       }
       maintenanceCursor = page.next
@@ -389,10 +401,14 @@ export const createTeacher = Effect.fnUntraced(function* (
     status: (id: string) => readSession(id, statusInside),
     view: (id: string, commentID?: string, direction?: "older" | "newer") => readSession(id, (session) => Effect.gen(function* () {
       const status = yield* statusInside(session)
-      const view = yield* store.view(id, commentID, direction)
-      return { ...view, status }
+      if (direction && commentID && !history.has(id, commentID))
+        return yield* Effect.fail(new Unavailable("This comment has expired. Refresh the view."))
+      return { ...history.view(id, commentID, direction), status }
     })),
-    list: (id: string, cursor?: string, limit?: number) => readSession(id, () => store.list(id, cursor, limit)),
+    list: (id: string, cursor?: string, limit?: number) => readSession(id, () => {
+      const page = history.list(id, cursor, limit)
+      return page ? Effect.succeed(page) : Effect.fail(new Unavailable("This history page has expired. Refresh the list."))
+    }),
     setEnabled,
   }
 })

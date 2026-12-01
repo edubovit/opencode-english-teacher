@@ -1,167 +1,110 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { Deferred, Effect, Exit, Fiber } from "effect"
-import type { Comment } from "../src/contracts.ts"
-import { createStore, reserveSession } from "../src/storage.ts"
-import { memoryStorage, model } from "./server-fixtures.ts"
+import { Deferred, Effect, Fiber } from "effect"
+import { createStore, StoreError, type SessionQueues } from "../src/storage.ts"
+import { memoryStorage } from "./server-fixtures.ts"
 
-function comment(order: number, sessionID = "one"): Comment {
-  return {
-    id: `message-${order}`, sessionID, preview: "This gives advices.", sourceTime: order,
-    completedAt: 1000 - order, model,
-    corrections: [{ original: "gives advices", replacement: "gives advice" }],
-  }
-}
+const key = (id: string) => `v2/settings/${encodeURIComponent(id)}`
 
-test("storage orders by admission, pages bounded bodies, and keeps stable navigation anchors", async () => {
+test("only explicit overrides get a durable key; reads and forks do not initialize settings", async () => {
   await Effect.runPromise(Effect.gen(function* () {
     const memory = memoryStorage()
     const store = createStore(memory.storage)
-    for (const order of [2, 1, 4, 3]) yield* store.save(comment(order), order, () => true)
-    assert.equal((yield* store.view("one")).comment?.id, "message-4")
-    assert.equal((yield* store.view("one", "message-3", "older")).comment?.id, "message-2")
-    assert.equal((yield* store.view("one", "message-3", "newer")).comment?.id, "message-4")
-    assert.equal((yield* store.view("one", "message-1", "older")).comment?.id, "message-1")
-    assert.equal((yield* store.view("one", "message-4", "newer")).comment?.id, "message-4")
-    const first = yield* store.list("one", undefined, 2)
-    assert.deepEqual(first.items.map((item) => item.id), ["message-4", "message-3"])
-    assert.equal(first.total, 4)
-    yield* store.save(comment(5), 5, () => true)
-    const next = yield* store.list("one", first.next!, 2)
-    assert.deepEqual(next.items.map((item) => item.id), ["message-2", "message-1"])
-    assert.equal(next.next, null)
-    assert.equal((yield* store.view("one", "message-3")).position, 3)
-    assert.equal(yield* store.save(comment(3), 3, () => true), false)
-    assert.equal((yield* store.state("one")).count, 5)
-  }))
-})
-
-test("history browsing loads only requested bodies, not all stored corrections", async () => {
-  await Effect.runPromise(Effect.gen(function* () {
-    const memory = memoryStorage()
-    const store = createStore(memory.storage)
-    for (let order = 1; order <= 240; order++) yield* store.save(comment(order), order, () => true)
-    memory.reads.length = 0
-    memory.scans.length = 0
-    assert.equal((yield* store.state("one")).count, 240)
-    assert.equal(memory.scans.length, 0)
-    const page = yield* store.list("one", undefined, 3)
-    assert.equal(page.items.length, 3)
-    assert.equal(memory.reads.filter((key) => key.includes("/comment/")).length, 3)
-    memory.reads.length = 0
-    const old = yield* store.view("one", "message-1")
-    assert.equal(old.position, 240)
-    assert.equal(memory.reads.filter((key) => key.includes("/comment/")).length, 1)
-    assert.ok(memory.scans.every((scan) => scan.limit! <= 100))
-  }))
-})
-
-test("settings and corrections survive new stores; forks and encoded identities remain independent", async () => {
-  await Effect.runPromise(Effect.gen(function* () {
-    const memory = memoryStorage()
-    const store = createStore(memory.storage)
+    assert.deepEqual(yield* store.state("one"), { sessionID: "one" })
+    assert.deepEqual(yield* store.owners(), { ids: [], next: undefined })
+    assert.equal(memory.data.size, 0)
+    const child = "one/fork %🦉"
     yield* store.setEnabled("one", false)
-    yield* store.save(comment(1), 1, () => true)
-    yield* store.save(comment(1, "one/child"), 1, () => true)
+    assert.deepEqual(yield* store.state(child), { sessionID: child })
+    yield* store.setEnabled(child, false)
+    yield* store.setEnabled(child, true)
     const reload = createStore(memory.storage)
-    assert.equal((yield* reload.state("one")).enabled, false)
-    assert.equal((yield* reload.view("one")).total, 1)
-    assert.deepEqual(yield* reload.state("fork"), { version: 1, sessionID: "fork", count: 0 })
+    assert.deepEqual(yield* reload.state("one"), { sessionID: "one", enabled: false })
+    assert.deepEqual([...memory.data.keys()], [key("one"), key(child)])
     yield* reload.purge("one")
-    assert.equal((yield* reload.view("one")).total, 0)
-    assert.equal((yield* reload.view("one/child")).total, 1)
+    assert.deepEqual(yield* reload.state("one"), { sessionID: "one" })
+    assert.deepEqual(yield* reload.state(child), { sessionID: child, enabled: true })
+    assert.deepEqual([...memory.data.values()], [{ sessionID: child, enabled: true }])
+    assert.deepEqual((yield* reload.owners()).ids, [child])
   }))
 })
 
-test("interrupted storage commits are rolled back, never replayed or counted as successful", async () => {
+test("rolled back or abandoned toggles restore the acknowledged override, including no override", async () => {
   await Effect.runPromise(Effect.gen(function* () {
     const memory = memoryStorage()
     const store = createStore(memory.storage)
-    yield* store.save(comment(1), 1, () => true)
-    memory.onSet((key) => { if (key.includes("/index/")) throw new Error("secret storage contents") })
-    const failure = yield* Effect.exit(store.save(comment(2), 2, () => true))
-    assert.ok(Exit.isFailure(failure))
-    memory.onSet()
     const reload = createStore(memory.storage)
-    assert.equal((yield* reload.state("one")).count, 1)
-    assert.deepEqual((yield* reload.list("one")).items.map((item) => item.id), ["message-1"])
-    assert.ok(![...memory.data.keys()].some((key) => key.endsWith("message-2")))
-  }))
-})
+    assert.equal(yield* store.prepareEnabled("one", true, () => false), null)
+    assert.equal(memory.data.size, 0)
+    assert.ok(yield* store.prepareEnabled("one", false, () => true))
+    assert.deepEqual(yield* reload.state("one"), { sessionID: "one" })
+    assert.equal(memory.data.size, 0)
+    const prepared = yield* store.prepareEnabled("one", false, () => true)
+    assert.ok(prepared)
+    yield* store.commit(prepared)
+    assert.ok(yield* store.prepareEnabled("one", true, () => true))
+    yield* store.rollback("one")
+    assert.equal((yield* reload.state("one")).enabled, false)
 
-test("stale authority during a write cannot leave a saved comment", async () => {
-  await Effect.runPromise(Effect.gen(function* () {
-    const memory = memoryStorage()
-    const store = createStore(memory.storage)
     let valid = true
-    memory.onSet((key) => { if (key.includes("/comment/")) valid = false })
-    assert.equal(yield* store.save(comment(1), 1, () => valid), false)
-    assert.equal((yield* store.state("one")).count, 0)
-    assert.deepEqual((yield* store.list("one")).items, [])
+    memory.onSet(() => { valid = false })
+    assert.equal(yield* store.prepareEnabled("one", true, () => valid), null)
+    assert.deepEqual(memory.data.get(key("one")), { sessionID: "one", enabled: false })
+    memory.onSet()
+    const failed = yield* store.prepareEnabled("one", true, () => true)
+    assert.ok(failed)
+    memory.onSet(() => { throw new Error("PRIVATE HOST DIAGNOSTIC") })
+    const error = yield* Effect.flip(store.commit(failed))
+    assert.ok(error instanceof StoreError)
+    assert.doesNotMatch(error.message, /PRIVATE/)
+    memory.onSet()
+    assert.deepEqual(yield* reload.state("one"), { sessionID: "one", enabled: false })
   }))
 })
 
-test("unknown/corrupt persisted schemas are preserved and foreign cursors are refused", async () => {
+test("deletion reconciliation pages settings directly and skips unknown records without blocking later owners", async () => {
   await Effect.runPromise(Effect.gen(function* () {
     const memory = memoryStorage()
     const store = createStore(memory.storage)
-    memory.data.set("v1/session/one/state", { version: 2, sessionID: "one", count: 4 })
-    assert.ok(Exit.isFailure(yield* Effect.exit(store.state("one"))))
-    assert.deepEqual(memory.data.get("v1/session/one/state"), { version: 2, sessionID: "one", count: 4 })
-    assert.ok(Exit.isFailure(yield* Effect.exit(store.list("two", "v1/session/one/index/anything"))))
+    memory.data.set(key("000"), { version: 3, enabled: false })
+    memory.data.set(key("001"), { sessionID: "\ud800", enabled: false })
+    memory.data.set(key("002"), { sessionID: "other", enabled: false })
+    for (let i = 0; i < 30; i++) yield* store.setEnabled(`session-${i}`, false)
+    const first = yield* store.owners()
+    assert.ok(first.next)
+    const second = yield* store.owners(first.next)
+    assert.equal(second.next, undefined)
+    const owners = [...first.ids, ...second.ids]
+    assert.equal(new Set(owners).size, 30)
+    assert.ok(owners.every((id) => id.startsWith("session-")))
+    assert.ok(memory.scans.every((scan) => scan.prefix === "v2/settings/" && scan.limit === 25))
+    assert.ok((yield* Effect.flip(store.purge("000"))) instanceof StoreError)
+    assert.deepEqual(memory.data.get(key("000")), { version: 3, enabled: false })
   }))
 })
 
-test("canceling a reserved middle operation never bypasses the current session owner", async () => {
+test("a canceled middle reservation cannot bypass its holder; reservations are shared only across the supplied host queues", async () => {
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    const first = reserveSession("reserved")
-    const middle = reserveSession("reserved")
-    const last = reserveSession("reserved")
+    const memory = memoryStorage()
+    const queues: SessionQueues = new Map()
+    const first = createStore(memory.storage, queues).reserveSession("reserved")
+    const other = createStore(memory.storage, queues)
+    const middle = other.reserveSession("reserved")
+    const last = other.reserveSession("reserved")
     const release = yield* Deferred.make<void>()
     const holder = yield* first.run(Deferred.await(release)).pipe(Effect.forkScoped({ startImmediately: true }))
     const canceled = yield* middle.run(Effect.void).pipe(Effect.forkScoped({ startImmediately: true }))
     let entered = false
     const follower = yield* last.run(Effect.sync(() => { entered = true })).pipe(Effect.forkScoped({ startImmediately: true }))
     yield* Fiber.interrupt(canceled)
-    for (let i = 0; i < 10; i++) yield* Effect.yieldNow
+    const independent = createStore(memoryStorage().storage)
+    assert.equal(yield* independent.serialized("reserved", Effect.succeed("other host")), "other host")
+    assert.equal(yield* other.serialized("second session", Effect.succeed("other session")), "other session")
     assert.equal(entered, false)
     yield* Deferred.succeed(release, undefined)
     yield* Fiber.join(holder)
     yield* Fiber.join(follower)
     assert.equal(entered, true)
+    assert.equal(queues.size, 0)
   })))
-})
-
-test("an unsupported owner record cannot indefinitely block deletion cleanup for other owners", async () => {
-  await Effect.runPromise(Effect.gen(function* () {
-    const memory = memoryStorage()
-    const store = createStore(memory.storage)
-    memory.data.set("v1/owners/000", { version: 2, sessionID: "not-the-key" })
-    memory.data.set("v1/owners/001", { sessionID: "\ud800" })
-    for (let i = 1; i <= 30; i++) yield* store.setEnabled(`session-${i}`, false)
-    const first = yield* store.owners()
-    const second = yield* store.owners(first.next)
-    assert.equal(new Set([...first.ids, ...second.ids]).size, 30)
-    assert.ok(!first.ids.includes("not-the-key"))
-    assert.deepEqual(memory.data.get("v1/owners/000"), { version: 2, sessionID: "not-the-key" })
-  }))
-})
-
-test("abandoned prepared comments and settings remain recoverable across store instances", async () => {
-  await Effect.runPromise(Effect.gen(function* () {
-    const memory = memoryStorage()
-    const store = createStore(memory.storage)
-    yield* store.save(comment(1), 1, () => true)
-    yield* store.setEnabled("one", false)
-    const unpublished = yield* store.prepare(comment(2), 2, () => true)
-    assert.equal(unpublished?.count, 2)
-    assert.equal(unpublished?.pending?.count, 1)
-    const fresh = createStore(memory.storage)
-    assert.equal((yield* fresh.state("one")).count, 1)
-    assert.deepEqual((yield* fresh.list("one")).items.map((item) => item.id), ["message-1"])
-    yield* fresh.prepareEnabled("one", true, () => true)
-    const next = createStore(memory.storage)
-    assert.equal((yield* next.state("one")).enabled, false)
-    assert.equal((yield* next.state("one")).count, 1)
-  }))
 })

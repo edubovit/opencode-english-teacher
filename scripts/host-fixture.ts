@@ -7,6 +7,7 @@ import { createServer, type ServerResponse } from "node:http"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { OpenCode, type OpenCodeClient, type RpcEventPayload } from "@opencode/client"
@@ -32,7 +33,7 @@ export type CorrectedEvent = RpcEventPayload<typeof EnglishTeacher, "corrected">
 export async function fingerprint(directory: string, nested = false): Promise<string> {
   const hash = createHash("sha256")
   for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
-    if (!nested && !["server.ts", "tui.ts", "src", "dist", "package.json", "README.md"].includes(entry.name)) continue
+    if (!nested && !["server.ts", "tui.ts", "src", "dist", "docs", "package.json", "README.md", "LICENSE"].includes(entry.name)) continue
     const path = join(directory, entry.name)
     hash.update(entry.name)
     hash.update(entry.isDirectory() ? await fingerprint(path, true) : await readFile(path))
@@ -40,7 +41,7 @@ export async function fingerprint(directory: string, nested = false): Promise<st
   return hash.digest("hex")
 }
 
-export async function fixture(options: { plugin?: string; pack?: boolean } = {}) {
+export async function fixture(options: { plugin?: string; pack?: boolean; upgradeFrom?: string } = {}) {
   const executable = process.env.OPENCODE_BIN ?? (process.platform === "win32"
     ? join(dirname(process.execPath), "node_modules", "@opencode", "cli", "bin", "opencode.exe") : "opencode")
   assert.ok(!/\.(cmd|ps1)$/i.test(executable), "OPENCODE_BIN must name the native executable, not an npm shim")
@@ -93,14 +94,25 @@ export async function fixture(options: { plugin?: string; pack?: boolean } = {})
   let eventAbort = new AbortController()
   let eventTask: Promise<void> | undefined
   let eventConnected = false
+  let locationShutdowns = 0
   const requests: Captured[] = []
   const corrected: CorrectedEvent[] = []
   const replies = new Map<string, Reply>()
+  const analyzed = new Set<string>()
   const holds = new Map<string, { response: ServerResponse; finish(): void; captured: Captured }>()
   const checks: string[] = []
   const source = resolve(options.plugin ?? repository)
   const sourceFingerprint = await fingerprint(source)
+  const legacy = options.upgradeFrom && resolve(options.upgradeFrom)
+  const servers: { pid: number; plugin: string }[] = []
   let plugin = source
+  let candidate = source
+  const namespace = `plugin:${Array.from(PLUGIN_ID, char => char.charCodeAt(0).toString(16).padStart(4, "0")).join("")}:`
+  const teacherRecords = () => {
+    const db = new DatabaseSync(join(root, "data", "smoke.db"), { readOnly: true, timeout: 5000 })
+    try { return db.prepare("SELECT key, value FROM kv WHERE key GLOB ? ORDER BY key").all(namespace + "*") }
+    finally { db.close() }
+  }
 
   const until = async <T>(condition: () => T | Promise<T>, label: string, timeout = 30_000): Promise<NonNullable<T>> => {
     const end = Date.now() + timeout
@@ -154,10 +166,12 @@ export async function fixture(options: { plugin?: string; pack?: boolean } = {})
         assert.ok(teacherPrompt.startsWith(teacherContract), "Teacher request lost its fixed contract")
         assert.equal(teacherPrompt.split("ISOLATED_MESSAGE_JSON:").length, 2, "Teacher request has an ambiguous message boundary")
         assert.equal(wire.tools?.length ?? 0, 0, "Teacher received tools")
-        assert.doesNotMatch(serialized, /PRIOR_CONTEXT_SENTINEL|ASSISTANT_CONTEXT_SENTINEL|REPOSITORY_INSTRUCTIONS_SENTINEL|ATTACHMENT_SENTINEL|SESSION_METADATA_SENTINEL|data:image|image_url|tool_calls/)
+        assert.doesNotMatch(serialized, /PRIOR_CONTEXT_SENTINEL|ASSISTANT_CONTEXT_SENTINEL|REPOSITORY_INSTRUCTIONS_SENTINEL|ATTACHMENT_SENTINEL|SESSION_METADATA_SENTINEL|EARLIER_CORRECTION_SENTINEL|LEGACY_CORRECTION_ONLY_SENTINEL|TOAST_CONTENT_SENTINEL|data:image|image_url|tool_calls/)
         const matches = [...replies.keys()].filter(key => serialized.includes(key))
         assert.equal(matches.length, 1, "Teacher did not isolate exactly one submitted input")
         marker = matches[0]
+        assert.ok(!analyzed.has(marker), "Teacher replayed an already analyzed fixture input")
+        analyzed.add(marker)
         text = replies.get(marker)!.text
       }
       const finish = () => {
@@ -213,7 +227,7 @@ export async function fixture(options: { plugin?: string; pack?: boolean } = {})
     await save("host-output.log", hostOutput)
     await save("host.log", await readFile(join(root, "data", "opencode", "log", "opencode.log"), "utf8").catch(() => ""))
     await save("requests.json", JSON.stringify(requests, null, 2))
-    await save("result.json", JSON.stringify({ passed: passed && !cleanupError, stage, checks, version: hostVersion, executable, headerEvidence, plugin, sourceUnchanged: unchanged,
+    await save("result.json", JSON.stringify({ passed: passed && !cleanupError, stage, checks, version: hostVersion, executable, headerEvidence, plugin, servers, sourceFingerprint, sourceUnchanged: unchanged,
       error: error instanceof Error ? error.stack : error, cleanupError: cleanupError instanceof Error ? cleanupError.message : cleanupError }, null, 2))
     await rm(configPath, { force: true })
     if (cleanupError) throw cleanupError
@@ -236,6 +250,7 @@ export async function fixture(options: { plugin?: string; pack?: boolean } = {})
     assert.equal(info.version, hostVersion)
     assert.equal(info.pid, host.pid, "Connected to a host we do not own")
     assert.ok(resolve(info.paths.tmp).startsWith(root + sep), "Host temp directory is not isolated")
+    servers.push({ pid: info.pid, plugin })
     eventAbort = new AbortController()
     eventConnected = false
     eventTask = (async () => {
@@ -253,6 +268,7 @@ export async function fixture(options: { plugin?: string; pack?: boolean } = {})
             if (!line.startsWith("data:")) continue
             const event = JSON.parse(line.slice(5))
             if (event.type === "server.connected") eventConnected = true
+            if (event.type === "location.shutdown" && event.location?.directory === workspace) locationShutdowns++
             if (event.type === "rpc.english-teacher.corrected") corrected.push(event)
           }
         }
@@ -310,12 +326,19 @@ export async function fixture(options: { plugin?: string; pack?: boolean } = {})
       await mkdir(install)
       await writeFile(join(install, "package.json"), JSON.stringify({ name: "english-smoke-install", private: true, version: "0.0.0" }))
       runNpm(["install", join(root, packed[0].filename), "--ignore-scripts", "--no-audit", "--no-fund", "--registry=https://registry.npmjs.org/"], install)
-      plugin = join(install, "node_modules", PLUGIN_ID)
-      await access(join(plugin, "server.ts"))
-      await access(join(plugin, "tui.ts"))
-      assert.equal(await fingerprint(plugin), sourceFingerprint, "Packed production contents differ from source")
-      checks.push("fresh npm pack and install with normal peer resolution (isolated npm config/cache; public package downloads only)")
+      candidate = join(install, "node_modules", PLUGIN_ID)
+      await access(join(candidate, "server.ts"))
+      await access(join(candidate, "tui.ts"))
+      assert.equal(await fingerprint(candidate), sourceFingerprint, "Packed production contents differ from source")
+      checks.push("fresh tarball installed with normal peer resolution and registered by file directory (isolated npm config/cache; public package downloads only)")
     }
+    if (legacy) {
+      const { name, version } = JSON.parse(await readFile(join(legacy, "package.json"), "utf8"))
+      assert.equal(name, PLUGIN_ID)
+      assert.equal(version, "0.3.0", "The upgrade fixture must be the old production plugin")
+      assert.notEqual(legacy, source)
+    }
+    plugin = legacy ?? candidate
     provider.listen(0, "127.0.0.1")
     await once(provider, "listening")
     const address = provider.address()
@@ -349,7 +372,8 @@ export async function fixture(options: { plugin?: string; pack?: boolean } = {})
   }
 
   return {
-    root, workspace, executable, env, requests, corrected, checks, until, quiet, loaded, writeOptions, save, close,
+    root, workspace, executable, env, requests, corrected, checks, until, quiet, loaded, writeOptions, save, close, teacherRecords,
+    get locationShutdowns() { return locationShutdowns },
     get client() { return client }, get url() { return hostURL }, get rpc() { return client.rpc(EnglishTeacher) },
     get rpcOptions() { return { location: { directory: workspace }, signal: AbortSignal.any([deadline, AbortSignal.timeout(15_000)]) } },
     stage(label: string) { stage = label; console.log(`SYNTHETIC ONLY: ${label}`) },
@@ -360,6 +384,14 @@ export async function fixture(options: { plugin?: string; pack?: boolean } = {})
     },
     held(marker: string) { return holds.get(marker)?.captured },
     release(marker: string) { const hold = holds.get(marker); assert.ok(hold, "No held request"); hold.finish() },
+    async upgrade() {
+      assert.ok(legacy && plugin === legacy)
+      await stop()
+      plugin = candidate
+      await writeOptions({})
+      await start()
+      await loaded()
+    },
     async restart() { await stop(); await start(); await loaded() },
   }
 }

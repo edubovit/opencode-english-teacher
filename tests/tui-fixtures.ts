@@ -20,14 +20,17 @@ export function fixture(items = [comment("newest"), comment("older")]) {
   const remote: TeacherRemote = {
     async view({ id, direction }) {
       let index = id ? data.items.findIndex(item => item.id === id) : 0
+      if (index < 0 && direction) throw { type: "unavailable", message: "Missing anchor", data: null }
       if (index < 0) index = 0
-      if (direction === "older") index = Math.min(index + 1, data.items.length - 1)
-      if (direction === "newer") index = Math.max(index - 1, 0)
+      else if (direction === "older") index = Math.min(index + 1, data.items.length - 1)
+      else if (direction === "newer") index = Math.max(index - 1, 0)
       return { status: status(), comment: data.items[index] ?? null, position: data.items.length ? index + 1 : 0, total: data.items.length }
     },
     async list(cursor) {
-      const index = Number(cursor ?? 0)
-      return { items: data.items.slice(index, index + 20), total: data.items.length, next: index + 20 < data.items.length ? String(index + 20) : null }
+      const index = cursor === undefined ? 0 : data.items.findIndex(item => item.id === cursor) + 1
+      if (cursor !== undefined && index === 0) throw { type: "unavailable", message: "Expired cursor", data: null }
+      const items = data.items.slice(index, index + 20)
+      return { items, total: data.items.length, next: index + items.length < data.items.length ? items.at(-1)!.id : null }
     },
     async setEnabled(enabled) { data.enabled = enabled; return status() },
   }

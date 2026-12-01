@@ -7,10 +7,13 @@ import type { Correction, ModelRef } from "../src/contracts.ts"
 import { isSessionNotFoundError, type SessionPromptInput } from "@opencode/client"
 
 const args = process.argv.slice(2)
-assert.ok(args.every(arg => ["--pack", "--tui"].includes(arg) || !arg.startsWith("--")), "Usage: host-smoke.ts [--pack] [--tui] [pluginDirectory]")
+assert.ok(args.every(arg => ["--pack", "--tui"].includes(arg) || arg.startsWith("--upgrade-from=") || !arg.startsWith("--")), "Usage: host-smoke.ts [--pack] [--tui] [--upgrade-from=old030Directory] [pluginDirectory]")
 const paths = args.filter(arg => !arg.startsWith("--"))
 assert.ok(paths.length <= 1, "Only one plugin directory may be supplied")
-const test = await fixture({ plugin: paths[0], pack: args.includes("--pack") })
+const upgradeArg = args.find(arg => arg.startsWith("--upgrade-from="))
+const upgradeFrom = upgradeArg?.slice("--upgrade-from=".length)
+assert.ok(upgradeArg === undefined || upgradeFrom, "Supply the old 0.3.0 plugin directory")
+const test = await fixture({ plugin: paths[0], pack: args.includes("--pack"), upgradeFrom })
 let passed = false
 let failure: unknown
 const correction: Correction = { original: "gives advices", replacement: "gives advice", explanation: "Advice is uncountable. EARLIER_CORRECTION_SENTINEL." }
@@ -18,6 +21,15 @@ const sourceModel: ModelRef = { providerID, id: "source", variant: "high" }
 const status = (sessionID: string) => test.rpc.status({ sessionID }, test.rpcOptions)
 const view = (sessionID: string) => test.rpc.view({ sessionID }, test.rpcOptions)
 const toggle = (sessionID: string, enabled: boolean) => test.rpc.setEnabled({ sessionID, enabled }, test.rpcOptions)
+const pluginKV = () => JSON.stringify(test.teacherRecords())
+const unavailable = (error: unknown) => Boolean(error && typeof error === "object" && "type" in error && error.type === "unavailable")
+const emptyHistory = async (sessionID: string) => {
+  const current = await status(sessionID)
+  assert.equal(current.count, 0)
+  assert.equal(current.pending, 0)
+  assert.deepEqual(await view(sessionID), { status: current, comment: null, position: 0, total: 0 })
+  assert.deepEqual(await test.rpc.list({ sessionID }, test.rpcOptions), { items: [], next: null, total: 0 })
+}
 const create = async (title: string, parentID?: string, model: ModelRef = sourceModel) => (await test.client.session.create({
   title: `Synthetic ${title}`, location: { directory: test.workspace }, model, ...(parentID ? { parentID } : {}),
   metadata: { sentinel: "SESSION_METADATA_SENTINEL" },
@@ -45,7 +57,7 @@ const analyze = async (sessionID: string, marker: string, result: Correction[] |
   if (expected) {
     const latest = (await view(sessionID)).comment!
     assert.deepEqual(latest.corrections, result)
-    await test.until(() => test.corrected.some(event => event.data.commentID === latest.id), "correction event after persistence")
+    await test.until(() => test.corrected.some(event => event.data.commentID === latest.id), "correction event after publication")
     assert.equal(test.corrected.filter(event => event.data.commentID === latest.id).length, 1)
   }
   return request
@@ -60,11 +72,46 @@ const assertSilent = async (action: () => Promise<unknown>) => {
 }
 
 try {
+  if (upgradeFrom) {
+    test.stage("upgrade from production 0.3.0 using the same private database")
+    const enabled = await create("old explicit on")
+    const disabled = await create("old explicit off")
+    const implicit = await create("old implicit default")
+    const legacyCorrection = [{ ...correction, explanation: "LEGACY_CORRECTION_ONLY_SENTINEL." }]
+    await toggle(enabled, true)
+    await analyze(enabled, "The old fig example gives advices.", legacyCorrection)
+    await analyze(enabled, "The old melon example gives advices.", legacyCorrection)
+    await analyze(disabled, "The old lily example gives advices.", legacyCorrection)
+    await toggle(disabled, false)
+    await analyze(implicit, "The old fern example gives advices.", legacyCorrection)
+    const oldPage = await test.rpc.list({ sessionID: enabled, limit: 1 }, test.rpcOptions)
+    assert.ok(oldPage.next)
+    assert.ok(test.teacherRecords().some(row => String(row.value).includes("LEGACY_CORRECTION_ONLY_SENTINEL")), "Old production plugin did not write the legacy fixture")
+    await assertSilent(async () => {
+      await test.upgrade()
+      for (const id of [enabled, disabled, implicit]) await emptyHistory(id)
+      assert.equal((await status(enabled)).enabled, true)
+      assert.equal((await status(enabled)).overridden, true)
+      assert.equal((await status(disabled)).enabled, false)
+      assert.equal((await status(disabled)).overridden, true)
+      assert.equal((await status(implicit)).enabled, true)
+      assert.equal((await status(implicit)).overridden, false)
+      assert.equal((await test.rpc.view({ sessionID: enabled, id: oldPage.items[0].id }, test.rpcOptions)).comment, null)
+      await assert.rejects(test.rpc.list({ sessionID: enabled, cursor: oldPage.next! }, test.rpcOptions), unavailable)
+      await test.until(() => !test.teacherRecords().some(row => /:v1\/(?:session|owners)\//.test(String(row.key)) || String(row.value).includes("LEGACY_CORRECTION_ONLY_SENTINEL")), "old recognized teacher KV removed")
+    })
+    await assertSilent(() => prompt(disabled, "The still disabled old lilac example gives advices."))
+    await analyze(enabled, "The upgraded chestnut example gives advices.")
+    assert.equal((await test.rpc.view({ sessionID: enabled, id: oldPage.items[0].id }, test.rpcOptions)).comment!.id, (await view(enabled)).comment!.id)
+    test.checks.push("real 0.3.0 records removed from logical plugin KV without restoring comments or cursor; explicit true/false settings and implicit default work after upgrade; no teacher replay, new admission produces the first current comment")
+  }
+
   test.stage("production discovery, authenticated RPC and independent settings")
   const root = await create("orchard session")
   const other = await create("independent session")
   assert.equal((await status(root)).enabled, true)
   assert.equal((await status(root)).overridden, false)
+  const beforeToggle = pluginKV()
   const unauthorized = await fetch(`${test.url}/api/rpc/english-teacher/status`, {
     method: "POST", redirect: "error", headers: { "content-type": "application/json" }, body: JSON.stringify({ input: { sessionID: root } }), signal: AbortSignal.timeout(10_000),
   })
@@ -75,7 +122,9 @@ try {
   await assertSilent(() => toggle(root, true))
   test.checks.push("production server/TUI discovery; native RPC authentication; independent persisted toggle; enabling does not backfill")
 
-  test.stage("single-message wire isolation and correction persistence")
+  test.stage("single-message wire isolation and RAM correction history")
+  const settingsOnly = pluginKV()
+  assert.ok(settingsOnly !== beforeToggle, "Missing positive control: explicit setting in private plugin KV")
   const firstWire = await analyze(root, "The orchard example gives advices.", [correction], {
     text: 'The orchard example gives advices.\n`Copied multiline\nsecret code phrase`\n[link]: /private "private reference title"',
     files: [{ uri: png, name: "ATTACHMENT_SENTINEL.png", description: "ATTACHMENT_SENTINEL description" }],
@@ -91,11 +140,12 @@ try {
   }
   const first = (await view(root)).comment!
   assert.deepEqual(first.model, sourceModel)
+  assert.ok(pluginKV() === settingsOnly, "A completed correction changed durable plugin KV")
   assert.equal((await test.client.session.list({ parentID: root })).data.length, 0, "Teacher created helper sessions")
   const history = await test.client.session.context({ sessionID: root })
   assert.equal(history.filter(message => message.type === "user").length, 2)
   assert.ok(!JSON.stringify(history).includes("EARLIER_CORRECTION_SENTINEL"), "Teacher wrote into coding history")
-  test.checks.push("captured teacher wire: one text-only message, no history/instructions/media/tools/metadata/corrections; inherited model and variant; no helper/session writes")
+  test.checks.push("captured teacher wire: one text-only message, no history/instructions/media/tools/metadata/corrections; inherited model and variant; no helper/session writes; positive-control private plugin KV unchanged by correction")
 
   test.stage("clean and malformed results remain out of commented history")
   const notices = test.corrected.length
@@ -171,6 +221,7 @@ try {
   assert.equal(page.items[0].id, newest.comment!.id)
   assert.ok(page.next)
   assert.equal((await test.rpc.list({ sessionID: busy, cursor: page.next!, limit: 1 }, test.rpcOptions)).items[0].id, older.comment!.id)
+  await assert.rejects(test.rpc.list({ sessionID: root, cursor: page.next! }, test.rpcOptions), unavailable)
   test.checks.push("busy/queued admissions analyzed independently; source ordering, older/newer boundaries and paginated corrected-only list")
 
   test.stage("disable held analysis: cancellation and no late publication")
@@ -205,7 +256,6 @@ try {
   await assert.rejects(test.client.session.get({ sessionID: deleted }), error => isSessionNotFoundError(error) && error.sessionID === deleted)
   assert.ok(!(await test.client.session.list({ directory: test.workspace })).data.some(session => session.id === deleted))
   await test.until(() => test.held(deletedMarker)?.closed, "session deletion interrupts teacher transport")
-  const unavailable = (error: unknown) => Boolean(error && typeof error === "object" && "type" in error && error.type === "unavailable")
   await assert.rejects(view(deleted), unavailable)
   await assert.rejects(test.rpc.list({ sessionID: deleted }, test.rpcOptions), unavailable)
   test.release(deletedMarker)
@@ -242,6 +292,7 @@ try {
   test.checks.push("sessions without explicit model inherit selected-agent model/variant or location default; teacher and coding wire agree; session model/agent unchanged")
 
   test.stage("all model/variant overrides and invalid configuration")
+  const serverPID = (await test.client.server.info()).pid
   const afterReload = (condition: () => Promise<boolean>, label: string) => test.until(() => condition().catch((error: unknown) => {
     if (error && typeof error === "object" && "type" in error && error.type === "rpc.unavailable") return false
     throw error
@@ -288,57 +339,132 @@ try {
   })
   await test.writeOptions({})
   await afterReload(async () => (await status(other)).enabled && !(await status(disabled)).error && !(await status(root)).error, "configuration recovery")
-  test.checks.push("four model/variant selection combinations verified on wire and storage; source model untouched; reload updates defaults but preserves overrides; invalid options suspend generation; unavailable variant and disabled model fail without fallback")
+  assert.equal((await test.client.server.info()).pid, serverPID)
+  assert.deepEqual((await view(root)).comment, first)
+  assert.deepEqual(await test.rpc.list({ sessionID: busy }, test.rpcOptions), independentHistory)
+  assert.equal((await test.rpc.list({ sessionID: busy, cursor: page.next!, limit: 1 }, test.rpcOptions)).items[0].id, older.comment!.id)
+  test.checks.push("four model/variant combinations verified on wire and in comments; same server PID across watched reloads retains comments, counts, cursor and overrides; invalid options suspend generation; unavailable variant and disabled model fail without fallback")
 
-  test.stage("private restart preserves storage without replaying work or notifications")
-  await toggle(root, false)
-  const saved = await test.rpc.list({ sessionID: busy }, test.rpcOptions)
-  const restartMarker = "The interrupted spruce example gives advices."
-  test.reply(restartMarker, [correction], true)
-  await prompt(other, restartMarker)
-  await test.until(() => test.held(restartMarker), "pending work before restart")
-  const callsBefore = test.teachers().length
-  const eventsBefore = test.corrected.length
-  await test.restart()
-  assert.equal((await status(root)).enabled, false)
-  assert.equal((await status(root)).overridden, true)
-  assert.equal((await status(other)).enabled, true)
-  assert.equal((await status(other)).pending, 0)
-  assert.deepEqual(await test.rpc.list({ sessionID: busy }, test.rpcOptions), saved)
-  assert.equal((await view(root)).comment!.id, first.id)
-  test.release(restartMarker)
-  await test.quiet(1_000)
-  assert.equal(test.teachers().length, callsBefore)
-  assert.equal(test.corrected.length, eventsBefore)
-  await assertSilent(() => toggle(root, true))
-  await analyze(root, "The fresh poplar example gives advices.")
-  test.checks.push("restart retains explicit per-session settings and comments, clears pending ownership, and performs no backfill, retry or correction-event replay")
+  test.stage("full public location reload reactivates the plugin in the same server")
+  const shutdowns = test.locationShutdowns
+  await assertSilent(async () => {
+    await test.client.location.reload()
+    await test.until(() => test.locationShutdowns > shutdowns, "old location reported shutdown")
+    await test.loaded()
+    assert.equal((await test.client.server.info()).pid, serverPID)
+    assert.equal((await status(root)).overridden, true)
+    assert.equal((await status(root)).enabled, true)
+    assert.deepEqual((await view(root)).comment, first)
+    assert.deepEqual(await test.rpc.list({ sessionID: busy }, test.rpcOptions), independentHistory)
+    assert.equal((await test.rpc.list({ sessionID: busy, cursor: page.next!, limit: 1 }, test.rpcOptions)).items[0].id, older.comment!.id)
+  })
+  test.checks.push("public location.reload emitted location.shutdown; after reactivation in the unchanged PID the same comments, cursor and explicit toggle are available without teacher traffic or corrected events")
 
   if (args.includes("--tui")) {
-    test.stage("installed TUI through PTY")
+    test.stage("installed TUI through PTY before server restart")
     const { verifyTui } = await import("./host-tui.ts")
     await verifyTui(test, busy)
     test.checks.push("installed TUI slash/palette, RPC, latest comment, page navigation, arrow scrolling, list/toggle/Escape, resize and input ownership")
   }
+
+  test.stage("private server restart clears RAM history without replay")
+  await toggle(root, false)
+  await toggle(busy, true)
+  const previous = await test.rpc.list({ sessionID: busy, limit: 1 }, test.rpcOptions)
+  assert.ok(previous.next && previous.total >= 2)
+  const restartMarker = "The interrupted spruce example gives advices."
+  const beforeHeld = pluginKV()
+  test.reply(restartMarker, [correction], true)
+  await prompt(other, restartMarker)
+  await test.until(() => test.held(restartMarker), "pending work before restart")
+  assert.equal((await status(other)).pending, 1)
+  assert.ok(pluginKV() === beforeHeld, "Held job changed durable plugin KV")
+  const sessions = await test.client.session.list({ directory: test.workspace, limit: 100 })
+  assert.ok(sessions.cursor.next)
+  assert.equal((await test.client.session.list({ cursor: sessions.cursor.next, limit: 100 })).data.length, 0, "Session fixture exceeded the first 100 rows")
+  const allSessions = sessions.data.map(session => session.id)
+  for (const id of [root, busy, other, ...test.corrected.map(event => event.data.sessionID).filter(id => id !== deleted)]) assert.ok(allSessions.includes(id))
+  const callsBefore = test.teachers().length
+  const eventsBefore = test.corrected.length
+  await test.restart()
+  assert.notEqual((await test.client.server.info()).pid, serverPID)
+  assert.equal((await status(root)).enabled, false)
+  assert.equal((await status(root)).overridden, true)
+  assert.equal((await status(busy)).enabled, true)
+  assert.equal((await status(busy)).overridden, true)
+  assert.equal((await status(other)).enabled, true)
+  assert.equal((await status(other)).overridden, false)
+  for (const id of allSessions) await emptyHistory(id)
+  const staleSelection = () => test.rpc.view({ sessionID: busy, id: previous.items[0].id }, test.rpcOptions)
+  const stalePage = () => test.rpc.list({ sessionID: busy, cursor: previous.next!, limit: 1 }, test.rpcOptions)
+  assert.deepEqual(await staleSelection(), await view(busy))
+  await assert.rejects(stalePage(), unavailable)
+  if (args.includes("--tui")) {
+    const { verifyEmptyTui } = await import("./host-tui.ts")
+    await verifyEmptyTui(test, busy)
+  }
+  await test.until(() => test.held(restartMarker)?.closed, "old server's held teacher transport closed")
+  test.release(restartMarker)
+  await test.quiet(1_000)
+  assert.equal(test.teachers().length, callsBefore)
+  assert.equal(test.corrected.length, eventsBefore)
+  await assertSilent(() => prompt(root, "The still disabled pine example gives advices."))
+  await assertSilent(() => toggle(root, true))
+  await analyze(root, "The fresh poplar example gives advices.")
+  await analyze(busy, "The fresh pinecone example gives advices.")
+  const latest = await view(busy)
+  assert.equal(latest.total, 1)
+  assert.notEqual(latest.comment!.id, previous.items[0].id)
+  assert.deepEqual(await staleSelection(), latest)
+  await assert.rejects(stalePage(), unavailable)
+  await emptyHistory(other)
+  test.checks.push("new server PID on the same private DB: every fixture session starts with empty view/list and zero count/pending; explicit on/off preserved; held job closed without retry, backfill or event replay; stale cursor rejected and stale selection returns only new history")
   test.stage("authenticated RPC remains isolated across plugin locations")
   const ownerHistory = await test.rpc.list({ sessionID: busy }, test.rpcOptions)
   const directory = join(test.root, "second-workspace")
   await mkdir(directory)
   await test.loaded(directory)
-  const foreignOptions = { ...test.rpcOptions, location: { directory } }
+  const foreignOptions = () => ({ ...test.rpcOptions, location: { directory } })
   const foreign = await test.client.session.create({ title: "Synthetic second location", location: { directory }, model: sourceModel })
-  assert.equal((await test.rpc.status({ sessionID: foreign.id }, foreignOptions)).enabled, true)
-  await assert.rejects(test.rpc.view({ sessionID: busy }, foreignOptions), unavailable)
-  await assert.rejects(test.rpc.list({ sessionID: busy }, foreignOptions), unavailable)
-  await assert.rejects(test.rpc.setEnabled({ sessionID: busy, enabled: false }, foreignOptions), unavailable)
+  assert.equal((await test.rpc.status({ sessionID: foreign.id }, foreignOptions())).enabled, true)
+  await assert.rejects(test.rpc.view({ sessionID: busy }, foreignOptions()), unavailable)
+  await assert.rejects(test.rpc.list({ sessionID: busy }, foreignOptions()), unavailable)
+  await assert.rejects(test.rpc.setEnabled({ sessionID: busy, enabled: false }, foreignOptions()), unavailable)
   await assert.rejects(status(foreign.id), unavailable)
   assert.equal((await status(busy)).enabled, true)
   assert.deepEqual(await test.rpc.list({ sessionID: busy }, test.rpcOptions), ownerHistory)
   test.checks.push("a second active plugin location cannot read corrected history or toggle a session owned by the first, and vice versa for status")
+  test.stage("native session move transfers access to the existing RAM history")
+  await assertSilent(async () => {
+    await test.client.session.move({ sessionID: busy, directory })
+    await test.until(async () => (await test.client.session.get({ sessionID: busy })).location.directory === directory, "native move to second location")
+    await assert.rejects(view(busy), unavailable)
+    await assert.rejects(test.rpc.list({ sessionID: busy }, test.rpcOptions), unavailable)
+    await assert.rejects(toggle(busy, false), unavailable)
+    assert.deepEqual(await test.rpc.view({ sessionID: busy }, foreignOptions()), latest)
+    assert.deepEqual(await test.rpc.list({ sessionID: busy }, foreignOptions()), ownerHistory)
+    await test.client.session.move({ sessionID: busy, directory: test.workspace })
+    await test.until(async () => (await test.client.session.get({ sessionID: busy })).location.directory === test.workspace, "native move back to original location")
+    await assert.rejects(test.rpc.view({ sessionID: busy }, foreignOptions()), unavailable)
+    await assert.rejects(test.rpc.setEnabled({ sessionID: busy, enabled: false }, foreignOptions()), unavailable)
+    assert.deepEqual(await view(busy), latest)
+    assert.deepEqual(await test.rpc.list({ sessionID: busy }, test.rpcOptions), ownerHistory)
+  })
+  test.checks.push("round-trip native session.move between active private locations: unchanged RAM history and setting for its current owner only; old owner cannot view or toggle; no extra teacher requests or correction events")
   for (const event of test.corrected) {
     assert.deepEqual(Object.keys(event.data).sort(), ["commentID", "sessionID", "sessionTitle"])
     assert.equal(event.location.directory, test.workspace)
   }
+  const rows = test.teacherRecords()
+  assert.ok(rows.length > 0)
+  for (const row of rows) {
+    const setting = JSON.parse(String(row.value))
+    assert.deepEqual(Object.keys(setting).sort(), ["enabled", "sessionID"])
+    assert.equal(typeof setting.enabled, "boolean")
+    assert.ok(allSessions.includes(setting.sessionID))
+    assert.ok(String(row.key).endsWith(`:v2/settings/${encodeURIComponent(setting.sessionID)}`))
+  }
+  test.checks.push(`after new comments, only ${rows.length} explicit on/off settings remain in the private plugin KV namespace`)
   assert.deepEqual(await test.client.credential.list(), [])
   passed = true
 } catch (error) {

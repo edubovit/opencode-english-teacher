@@ -3,6 +3,8 @@ import { Brand, Cause, Effect, Stream } from "effect"
 import { z } from "zod"
 import { parseOptions, ConfigError, type Options } from "./config.ts"
 import { PLUGIN_ID, type ModelRef } from "./contracts.ts"
+import { History } from "./history.ts"
+import { serverState } from "./server-state.ts"
 import { EnglishTeacher } from "./rpc.ts"
 import { createTeacher, MAX_INPUT, ModelUnavailable, Unavailable, type Admission, type SessionSnapshot, type TeacherHost } from "./service.ts"
 import { createStore, StoreError } from "./storage.ts"
@@ -189,13 +191,21 @@ export default Plugin.define({
     } catch (error) {
       configError = error instanceof ConfigError ? error.message : "Invalid English teacher options."
     }
+    const { sessions, queues } = serverState(ctx.app)
+    const store = createStore(ctx.storage, queues)
+    const migrated = yield* store.migrate().pipe(Effect.isSuccess)
+    if (!migrated) {
+      options = null
+      configError = "Could not clean up old English teacher storage. Check plugin storage and reload to retry."
+      yield* Effect.logWarning(configError)
+    }
     let emitChanged: TeacherHost["changed"] = () => Effect.void
     let emitCorrected: TeacherHost["corrected"] = () => Effect.void
     const teacher = yield* createTeacher({
       ...makeHost(ctx),
       changed: (id) => emitChanged(id),
       corrected: (id, commentID, title) => emitCorrected(id, commentID, title),
-    }, createStore(ctx.storage), options, configError)
+    }, store, options, configError, { history: new History(sessions) })
     const rpc = yield* ctx.rpc.register(EnglishTeacher, {
       status: ({ sessionID }, call) => teacher.status(sessionID).pipe(Effect.catchCause((cause) =>
         Effect.fail(call.error("unavailable", unavailableMessage(cause), null)))),

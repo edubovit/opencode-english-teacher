@@ -27,7 +27,7 @@ npm run test:host -- --tui
 npm run test:host -- --pack --tui
 ```
 
-The host harness uses a private OpenCode server, isolated user/config/data directories, generated authentication, and a loopback synthetic provider. It must not use real credentials or change the shared service. Set `OPENCODE_BIN` to the native executable when automatic discovery is unsuitable. Keep source files stable while installed-host tests are running; file watching can reload the test plugin mid-scenario.
+The host harness uses a private OpenCode server, isolated user/config/data directories, generated authentication, and a loopback synthetic provider. It must not use real credentials or change the shared service. Set `OPENCODE_BIN` to the native executable when automatic discovery is unsuitable. Keep source files stable while installed-host tests are running; file watching can reload the test plugin mid-scenario. To exercise migration, pass `--upgrade-from=/absolute/path/to/built-0.3.0-checkout` after the npm script's `--` separator. Only the harness inspects its temporary fixture database; the plugin uses public APIs.
 
 Real-provider checks consume usage and require explicit approval:
 
@@ -44,8 +44,8 @@ Test package contents with `npm pack --dry-run`. Test a freshly packed install t
 - The server observes successful user admissions. It ignores children, synthetic/control input, and foreign locations. Root user admissions from native automations and goal kickoffs have recognizable metadata. The 2.4.3 daily memory prompt has no origin marker; match its fixed opening line before processing any embedded transcript.
 - Local filtering removes obvious source/code material. Mention offsets must match the admitted text; a shifted offset is usable only when the label has one unambiguous match. If it cannot be located safely, skip the message. Global user-owned teacher instructions, a fixed response/isolation contract, and one filtered message form a stateless request. Language/authorship decisions that cannot be made locally remain conservative model judgments.
 - Configuration determines model/variant precedence. An explicit model override must be listed in the enabled chat catalog, even if the stateless API could resolve it by ID. Variant validation stays with the host. The teacher inherits the catalog selection, not a later `experimental.model.resolve` rewrite in the [session runner](https://github.com/anomalyco/opencode/blob/v2.4.3/packages/core/src/session/runner/model.ts). Session metadata is used only for routing, eligibility, and model selection; it is never analysis input.
-- Plugin storage owns corrections and session settings. Native session history, metadata, and model state are not modified.
-- Authenticated native RPC connects the server and TUI. Shared schemas validate inputs, outputs, stored comments, and model results.
+- Server RAM owns corrections. Plugin KV stores explicit session on/off choices, not feedback. Native session history, metadata, and model state are not modified.
+- Authenticated native RPC connects the server and TUI. Shared schemas validate inputs, outputs, comments, and model results.
 - Corrections are rendered by the UI, not copied as arbitrary model-formatted Markdown. Page Up means older; Page Down means newer.
 
 The server calls [`ctx.experimental.generate.text`](https://github.com/anomalyco/opencode/blob/v2.4.3/packages/core/src/generate.ts) in a scoped Effect and rejects stale results after interruption. Do not substitute `session.generate`, which includes history and agent context.
@@ -58,18 +58,19 @@ The stateless response exposes text, not usage or finish-reason metadata. Schema
 
 - Each admission has one identity; event repetition must not produce another correction or notification.
 - An explicit session override takes precedence over `enabledByDefault`. New sessions and forks do not inherit teacher state.
-- Disable, deletion, ownership loss, unload, and timeout revoke provisional work. Already-authorized final persistence drains; later disables are ordered behind it. Do not publish a late provisional result.
-- Persist before notifying. A storage failure is not a successful correction.
-- Do not replay missed events or restart saved jobs. Subscriptions are live-only.
+- Disable, deletion, ownership loss, unload, and timeout revoke pending work. Recheck ownership and job validity before inserting a comment into RAM; notify only after insertion.
+- Do not replay missed events or restart interrupted jobs. Subscriptions are live-only.
 - Sort by source admission order, never completion order. Do not jump to a newly completed comment while an older one is being read.
-- RPC handlers recheck the session's location after history reads and setting writes. After a comment is saved, recheck ownership before notifying; a failed notification does not invalidate the saved comment. TUI cache state is not write authority.
+- RPC handlers recheck the session's location after history reads and setting writes. A failed notification does not remove a comment. The TUI discards stale reads and cached pages on reconnect; it never restores history to the server.
 - Error text is sanitized. Do not log prompts, corrections, credentials, or raw provider output.
 
-Operational limits are constants: two simultaneous requests and 100 waiting jobs per location, a 120-second analysis deadline including queue/preflight time, and 64,000 UTF-16 characters of raw input. The deadline does not forcibly interrupt final persistence or recovery cleanup. Deletion reconciliation visits up to 25 stored session owners per minute per location and also runs on access. These are not extra configuration options.
+Operational limits are constants: two simultaneous requests and 100 waiting jobs per location, a 120-second analysis deadline including queue/preflight time, and 64,000 UTF-16 characters of raw input. Each location checks up to 25 session settings and 25 in-memory histories per minute for missed deletions. Deletion also reconciles on access.
 
-Persistent records use schema version 1. Session settings/counts, individual comments, reverse-admission-order indexes, and an owner index are separate KV records. Durable prepare markers keep incomplete corrections and setting changes unreadable until committed or rolled back. Admission decisions reserve FIFO order before background dispatch; later enabling cannot authorize earlier disabled input. Ownership epochs and scoped control fibers prevent stale toggles after movement or teardown.
+Corrections, previews, admission IDs, ordering and counts live in memory. Reopening a client reads the running server's history; starting a new server process starts empty, even with the same database. Cursors belong to one session's live history. Stale page cursors and relative navigation from a missing comment are rejected. A direct view with a missing selection opens the latest comment or the empty view. No jobs, comments or notifications are replayed.
 
-Final authorization settles under the session reservation immediately before clearing its durable marker. Later disables wait behind that final commit; teardown drains it rather than abandoning a partially written result. An already-authorized record can survive a crash without its toast. The host's ownership state and plugin KV have no joint transaction, so an external move can race an already-authorized final write. These are bounded guarantees, not crash-proof exactly-once processing or transactions across arbitrary writers.
+The local loader can reevaluate server modules. Keep the history maps and session reservations behind a versioned symbol and a `WeakMap` keyed by the host's **`ctx.app` object**, not its name or version. Standard 2.4.3 [server routes](https://github.com/anomalyco/opencode/blob/v2.4.3/packages/server/src/routes.ts) supply a host-wide app object to [plugin contexts](https://github.com/anomalyco/opencode/blob/v2.4.3/packages/core/src/plugin/host.ts). Its identity is not a documented lifetime guarantee. Test full location reloads on host upgrades. Keep jobs, subscribers, settings snapshots, and handlers local to their activation.
+
+On upgrade, remove recognized legacy correction data from plugin KV without importing it into RAM. Keep the last committed explicit setting, not a value from an interrupted toggle. Admission decisions and toggles reserve FIFO order for each session. A durable preparation marker protects setting writes; it is never used for comments. Removing KV entries is logical deletion, not secure erasure from database pages or backups.
 
 ## Dependency audit
 
@@ -79,6 +80,6 @@ The locked tree still contains advisories for [tar synchronous extraction](https
 
 ## Release gate
 
-Verify source and package loading, isolated provider requests, real-server RPC, cancellation, restart persistence, deletion cleanup, multi-session/location ownership, and actual terminal keyboard/modal behavior. Renderer tests alone do not prove installed TUI behavior. Synthetic provider success does not prove real authentication, correction quality, or all transport compatibility.
+Verify source and package loading, isolated provider requests, real-server RPC, cancellation, deletion, multi-session/location ownership, and actual terminal input. Restart an isolated server against the same database: history, counts, cursors, and pending jobs must not survive; explicit settings must. For upgrade tests, seed an old plugin through its production write path and check both the new RPC and the plugin's KV namespace. Renderer tests alone do not prove installed TUI behavior. Synthetic provider success does not prove real authentication, correction quality, or all transport compatibility.
 
 Do not commit, publish, activate globally, or restart the user's shared service as a side effect of testing.

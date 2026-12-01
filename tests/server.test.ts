@@ -4,18 +4,20 @@ import { Deferred, Effect, Exit, Fiber } from "effect"
 import { TestClock } from "effect/testing"
 import { makePrompt, parseCorrections, prepareText } from "../src/analysis.ts"
 import type { Options } from "../src/config.ts"
+import { History } from "../src/history.ts"
+import { PromptFileError } from "../src/prompt-file.ts"
 import { admissionFromEvent, admittedText, makeHost, resolveSourceModel, type Catalog } from "../src/server.ts"
-import { CONCURRENCY, createTeacher, DEADLINE_MS, MAX_INPUT, MAX_QUEUED } from "../src/service.ts"
+import { CONCURRENCY, createTeacher, DEADLINE_MS, MAX_INPUT, MAX_QUEUED, Unavailable } from "../src/service.ts"
 import { createStore } from "../src/storage.ts"
 import { admission, clean, corrected, eventually, fakeHost, memoryStorage, model, settled } from "./server-fixtures.ts"
-import { PromptFileError } from "../src/prompt-file.ts"
 
-const setup = Effect.fnUntraced(function* (options: Options | null = { enabledByDefault: true }, limits = {}) {
+const setup = Effect.fnUntraced(function* (options: Options = { enabledByDefault: true }, limits = {}) {
   const fake = fakeHost()
   const memory = memoryStorage()
   const store = createStore(memory.storage)
-  const teacher = yield* createTeacher(fake.host, store, options, options ? null : "Invalid teacher configuration.", limits)
-  return { ...fake, ...memory, store, teacher }
+  const history = new History()
+  const teacher = yield* createTeacher(fake.host, store, options, null, { ...limits, history })
+  return { ...fake, ...memory, store, history, teacher }
 })
 
 test("admission adapter accepts only same-location successful user text and excludes attachment bodies and mentions", () => {
@@ -154,14 +156,36 @@ test("stateless jobs are isolated, duplicates are ignored, and out-of-order comp
     yield* eventually(() => f.notifications.length === 1)
     yield* Deferred.succeed(f.calls[0].result, corrected)
     yield* settled(f.teacher)
-    assert.equal((yield* f.teacher.view("one")).comment?.id, "message-2")
     assert.deepEqual(f.notifications, [
       { sessionID: "one", commentID: "message-2", sessionTitle: "Source session" },
       { sessionID: "one", commentID: "message-1", sessionTitle: "Source session" },
     ])
     yield* f.teacher.admit(first)
+    yield* settled(f.teacher)
     assert.equal(f.calls.length, 2)
     assert.equal((yield* f.teacher.status("one")).count, 2)
+    const newest = yield* f.teacher.view("one")
+    assert.equal(newest.comment?.id, "message-2")
+    assert.equal(newest.position, 1)
+    assert.equal(newest.total, 2)
+    const older = yield* f.teacher.view("one", newest.comment!.id, "older")
+    assert.equal(older.comment?.id, "message-1")
+    assert.equal(older.position, 2)
+    assert.deepEqual(yield* f.teacher.view("one", older.comment!.id, "newer"), newest)
+    const page = yield* f.teacher.list("one", undefined, 1)
+    assert.deepEqual(page.items, [newest.comment])
+    assert.equal(page.total, 2)
+    assert.ok(page.next)
+    assert.deepEqual(yield* f.teacher.list("one", page.next, 1), { items: [older.comment], total: 2, next: null })
+    assert.ok((yield* Effect.flip(f.teacher.list("two", page.next, 1))) instanceof Unavailable)
+    yield* f.teacher.admit(admission(3))
+    yield* eventually(() => f.calls.length === 3)
+    yield* Deferred.succeed(f.calls[2].result, clean)
+    yield* settled(f.teacher)
+    assert.deepEqual(yield* f.teacher.view("one"), newest)
+    assert.equal(f.notifications.length, 2)
+    assert.deepEqual(f.writes, [], "even provisional correction, count, index or dedup writes are forbidden")
+    assert.equal(f.data.size, 0, "a commented session with no explicit setting has no durable state")
   })))
 })
 
@@ -204,6 +228,7 @@ test("clean and malformed results remain outside history; failures expose no raw
     assert.equal(status.count, 0)
     assert.equal(f.notifications.length, 0)
     assert.deepEqual((yield* f.teacher.list("one")).items, [])
+    assert.deepEqual(f.writes, [])
   })))
 })
 
@@ -226,34 +251,103 @@ test("disable interrupts running work, rejects queued work and never replays on 
     yield* eventually(() => f.calls.length === 2)
     yield* Deferred.succeed(f.calls[1].result, corrected)
     yield* settled(f.teacher)
-    assert.equal((yield* f.teacher.status("one")).count, 1)
+    assert.equal((yield* f.teacher.setEnabled("one", false)).count, 1)
+    assert.equal((yield* f.teacher.view("one")).comment?.id, "message-3")
+    const settingsOnly = memoryStorage()
+    const reference = createStore(settingsOnly.storage)
+    for (const enabled of [false, true, false]) yield* reference.setEnabled("one", enabled)
+    assert.deepEqual(f.writes, settingsOnly.writes, "setting changes never carry analysis data into KV")
   })))
 })
 
-test("explicit settings survive reload, new defaults apply only without overrides, invalid config stays inert", async () => {
+test("same-server reload keeps comments and explicit settings; new defaults and invalid config do not reanalyze", async () => {
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     const f = yield* setup({ enabledByDefault: false })
     yield* f.teacher.admit(admission(1))
     yield* settled(f.teacher)
     assert.equal(f.calls.length, 0)
+    assert.equal((yield* f.teacher.status("two")).enabled, false)
     yield* f.teacher.setEnabled("one", true)
+    const settingsWrites = [...f.writes]
     yield* f.teacher.admit(admission(2))
     yield* eventually(() => f.calls.length === 1)
     yield* Deferred.succeed(f.calls[0].result, corrected)
     yield* settled(f.teacher)
     yield* f.teacher.stop()
-    const next = yield* createTeacher(f.host, f.store, { enabledByDefault: false })
+    const next = yield* createTeacher(f.host, createStore(f.storage), { enabledByDefault: true }, null, { history: f.history })
     assert.equal((yield* next.status("one")).enabled, true)
-    assert.equal((yield* next.status("two")).enabled, false)
+    assert.equal((yield* next.status("one")).overridden, true)
+    assert.equal((yield* next.status("two")).enabled, true)
+    assert.equal((yield* next.status("two")).overridden, false)
     assert.equal((yield* next.view("one")).total, 1)
+    yield* next.admit(admission(2))
+    yield* settled(next)
+    assert.equal(f.calls.length, 1)
+    assert.equal(f.notifications.length, 1)
     yield* next.stop()
-    const invalid = yield* createTeacher(f.host, f.store, null, "Fix invalid teacher options.")
+    const invalid = yield* createTeacher(f.host, f.store, null, "Fix invalid teacher options.", { history: f.history })
     yield* invalid.admit(admission(3))
     assert.equal((yield* invalid.status("one")).enabled, false)
     assert.match((yield* invalid.status("one")).error!, /invalid/)
-    assert.equal((yield* invalid.view("one")).total, 1)
+    assert.equal((yield* invalid.view("one")).comment?.id, "message-2")
+    assert.deepEqual((yield* invalid.list("one")).items.map((item) => item.id), ["message-2"])
     assert.equal(f.calls.length, 1)
     assert.ok(Exit.isFailure(yield* Effect.exit(invalid.setEnabled("one", true))))
+    assert.deepEqual(f.writes, settingsWrites)
+  })))
+})
+
+test("a new server with the same durable KV starts empty, preserves overrides and never backfills old jobs or counts", async () => {
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const f = yield* setup({ enabledByDefault: false })
+    yield* f.teacher.setEnabled("one", true)
+    yield* f.teacher.setEnabled("two", false)
+    const settingsWrites = [...f.writes]
+    yield* f.teacher.admit(admission(1))
+    yield* f.teacher.admit(admission(2))
+    yield* eventually(() => f.calls.length === 2)
+    yield* Deferred.succeed(f.calls[0].result, corrected)
+    yield* Deferred.succeed(f.calls[1].result, corrected)
+    yield* settled(f.teacher)
+    const oldPage = yield* f.teacher.list("one", undefined, 1)
+    assert.equal(oldPage.total, 2)
+    assert.ok(oldPage.next)
+    yield* f.teacher.admit(admission(3))
+    yield* eventually(() => f.calls.length === 3)
+    yield* f.teacher.stop()
+    assert.ok(f.calls[2].interrupted)
+
+    const restarted = yield* createTeacher(f.host, createStore(f.storage), { enabledByDefault: true }, null, { history: new History() })
+    yield* Deferred.succeed(f.calls[2].result, corrected)
+    yield* restarted.maintain
+    const empty = yield* restarted.view("one", "message-2")
+    assert.equal(empty.comment, null)
+    assert.equal(empty.position, 0)
+    assert.equal(empty.total, 0)
+    assert.equal(empty.status.count, 0)
+    assert.equal(empty.status.pending, 0)
+    assert.equal(empty.status.enabled, true)
+    assert.equal(empty.status.overridden, true)
+    assert.deepEqual(yield* restarted.list("one"), { items: [], total: 0, next: null })
+    assert.ok((yield* Effect.flip(restarted.list("one", oldPage.next, 1))) instanceof Unavailable)
+    assert.ok((yield* Effect.flip(restarted.view("one", "message-2", "older"))) instanceof Unavailable)
+    assert.equal((yield* restarted.status("two")).enabled, false)
+    assert.equal((yield* restarted.status("two")).overridden, true)
+    yield* restarted.admit(admission(4, "two"))
+    yield* settled(restarted, "two")
+    assert.equal(f.calls.length, 3)
+    assert.equal(f.notifications.length, 2)
+
+    yield* restarted.admit(admission(4))
+    yield* eventually(() => f.calls.length === 4)
+    yield* Deferred.succeed(f.calls[3].result, corrected)
+    yield* settled(restarted)
+    const current = yield* restarted.view("one", "message-2")
+    assert.equal(current.comment?.id, "message-4", "a stale view selection falls back to the latest live comment")
+    assert.equal(current.status.count, 1)
+    assert.equal(current.total, 1)
+    assert.ok((yield* Effect.flip(restarted.view("one", "message-2", "newer"))) instanceof Unavailable)
+    assert.deepEqual(f.writes, settingsWrites)
   })))
 })
 
@@ -388,13 +482,14 @@ test("moves, deletion, lost observation and teardown revoke publication authorit
       else yield* f.teacher.stop()
       yield* eventually(() => f.calls[0].interrupted)
       yield* Deferred.succeed(f.calls[0].result, corrected)
-      assert.equal((yield* f.store.state("one")).count, 0)
+      assert.equal(f.history.count("one"), 0)
       assert.equal(f.notifications.length, 0)
+      assert.deepEqual(f.writes, [])
     })))
   }
 })
 
-test("missed moves are checked at commit; missed deletions purge settings and history on access", async () => {
+test("a missed move transfers only published comments and settings; a missed deletion purges both on access", async () => {
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     const f = yield* setup()
     yield* f.teacher.admit(admission(1))
@@ -408,98 +503,166 @@ test("missed moves are checked at commit; missed deletions purge settings and hi
     const before = f.changes.length
     yield* Deferred.succeed(f.calls[1].result, corrected)
     yield* eventually(() => f.changes.length > before)
-    const other = yield* createTeacher({ ...f.host, directory: "elsewhere" }, f.store, { enabledByDefault: true })
-    assert.equal((yield* other.status("one")).count, 1)
+    const other = yield* createTeacher({ ...f.host, directory: "elsewhere" }, f.store, { enabledByDefault: false }, null, { history: f.history })
+    assert.ok(Exit.isFailure(yield* Effect.exit(f.teacher.view("one"))))
+    assert.equal((yield* other.view("one")).comment?.id, "message-1")
+    assert.deepEqual((yield* other.list("one")).items.map((item) => item.id), ["message-1"])
+    assert.equal((yield* other.status("one")).enabled, true)
     assert.equal((yield* other.status("one")).overridden, true)
+    yield* other.admit({ ...admission(1), directory: "elsewhere" })
+    yield* settled(other)
+    assert.equal(f.calls.length, 2)
+    assert.equal(f.notifications.length, 1)
     f.sessions.delete("one")
     assert.ok(Exit.isFailure(yield* Effect.exit(other.status("one"))))
-    assert.deepEqual(yield* f.store.state("one"), { version: 1, sessionID: "one", count: 0 })
+    assert.equal((yield* f.store.state("one")).enabled, undefined)
+    assert.equal(f.history.count("one"), 0)
   })))
 })
 
-test("disable during storage commit rolls back a delayed result before acknowledging", async () => {
-  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    const fake = fakeHost()
-    const memory = memoryStorage()
-    const writing = yield* Deferred.make<void>()
-    const release = yield* Deferred.make<void>()
-    const store = createStore({ ...memory.storage, set: (key, value) => key.includes("/comment/")
-      ? Deferred.succeed(writing, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.andThen(memory.storage.set(key, value)))
-      : memory.storage.set(key, value) })
-    const teacher = yield* createTeacher(fake.host, store, { enabledByDefault: true })
-    yield* teacher.admit(admission(1))
-    yield* eventually(() => fake.calls.length === 1)
-    yield* Deferred.succeed(fake.calls[0].result, corrected)
-    yield* Deferred.await(writing)
-    const toggle = yield* teacher.setEnabled("one", false).pipe(Effect.forkScoped)
-    yield* Effect.yieldNow
-    yield* Deferred.succeed(release, undefined)
-    const result = yield* Fiber.join(toggle)
-    assert.equal(result.enabled, false)
-    assert.equal(result.count, 0)
-    assert.equal(fake.notifications.length, 0)
-    assert.deepEqual((yield* teacher.list("one")).items, [])
-  })))
-})
-
-test("a move missed during persistence is rolled back before another location can read it", async () => {
+test("a job discovering a missed deletion clears older history even when it interrupts itself", async () => {
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     const f = yield* setup()
-    f.onSet((key) => { if (key.includes("/comment/")) f.sessions.get("one")!.directory = "elsewhere" })
+    yield* f.teacher.setEnabled("one", true)
     yield* f.teacher.admit(admission(1))
     yield* eventually(() => f.calls.length === 1)
-    const before = f.changes.length
     yield* Deferred.succeed(f.calls[0].result, corrected)
-    yield* eventually(() => f.changes.length > before)
-    assert.equal((yield* f.store.state("one")).count, 0)
-    assert.equal(f.notifications.length, 0)
+    yield* settled(f.teacher)
+    assert.equal(f.history.count("one"), 1)
+    yield* f.teacher.admit(admission(2))
+    yield* eventually(() => f.calls.length === 2)
+    f.sessions.delete("one")
+    yield* Deferred.succeed(f.calls[1].result, corrected)
+    yield* eventually(() => f.history.count("one") === 0 && f.data.size === 0)
+    assert.equal(f.notifications.length, 1)
   })))
 })
 
-test("a move during the authorized final write keeps the record but sends no stale toast", async () => {
-  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    const f = yield* setup()
-    f.onSet((key, value) => {
-      if (key.endsWith("/state") && value && typeof value === "object" && "count" in value && value.count === 1 && !("pending" in value))
-        f.sessions.get("one")!.directory = "elsewhere"
-    })
-    yield* f.teacher.admit(admission(1))
-    yield* eventually(() => f.calls.length === 1)
-    const before = f.changes.length
-    yield* Deferred.succeed(f.calls[0].result, corrected)
-    yield* eventually(() => f.changes.length > before)
-    assert.equal((yield* f.store.state("one")).count, 1)
-    assert.deepEqual(f.notifications, [])
-  })))
-})
-
-test("history reads do not return data to the old workspace after a move during storage access", async () => {
-  for (const method of ["list", "view", "status"] as const) {
+test("disabling or stopping during the result's ownership check prevents even an in-memory publication", async () => {
+  for (const action of ["disable", "stop"] as const) {
     await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
       const f = fakeHost()
       const memory = memoryStorage()
-      const teacher = yield* createTeacher(f.host, createStore({ ...memory.storage, get: (key) => memory.storage.get(key).pipe(
-        Effect.tap(() => Effect.sync(() => { f.sessions.get("one")!.workspaceID = "other-workspace" })),
-      ) }), { enabledByDefault: true })
-      const reading: Effect.Effect<unknown, unknown> = teacher[method]("one")
-      assert.ok(Exit.isFailure(yield* Effect.exit(reading)))
+      const history = new History()
+      const release = yield* Deferred.make<void>()
+      let hold = false
+      let checking = false
+      const teacher = yield* createTeacher({ ...f.host, session: (id) => Effect.gen(function* () {
+        const snapshot = yield* f.host.session(id)
+        if (hold) {
+          hold = false
+          checking = true
+          yield* Deferred.await(release)
+        }
+        return snapshot
+      }) }, createStore(memory.storage), { enabledByDefault: true }, null, { history })
+      yield* teacher.admit(admission(1))
+      yield* eventually(() => f.calls.length === 1)
+      hold = true
+      yield* Deferred.succeed(f.calls[0].result, corrected)
+      yield* eventually(() => checking)
+      assert.equal(history.count("one"), 0)
+      assert.deepEqual(memory.writes, [])
+      const revoke = action === "disable" ? teacher.setEnabled("one", false).pipe(Effect.asVoid) : teacher.stop()
+      const revoked = yield* revoke.pipe(Effect.forkScoped({ startImmediately: true }))
+      yield* Deferred.succeed(release, undefined)
+      yield* Fiber.join(revoked)
+      if (action === "disable") {
+        const status = yield* teacher.status("one")
+        assert.equal(status.enabled, false)
+        assert.equal(status.count, 0)
+        assert.deepEqual((yield* teacher.list("one")).items, [])
+      } else assert.deepEqual(memory.writes, [])
+      assert.equal(history.count("one"), 0)
+      assert.deepEqual(f.notifications, [])
     })))
   }
 })
 
-test("a toggle cannot acknowledge the old owner if the session moved during the authorized write", async () => {
+test("forgetting the last history invalidates open views once, including on missed deletion", async () => {
+  for (const action of ["deleted", "maintain"] as const) {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const f = yield* setup()
+      yield* f.teacher.admit(admission(1))
+      yield* eventually(() => f.calls.length === 1)
+      yield* Deferred.succeed(f.calls[0].result, corrected)
+      yield* eventually(() => f.notifications.length > 0 && f.changes.length >= 2)
+      const before = f.changes.length
+      f.sessions.delete("one")
+      if (action === "deleted") yield* f.teacher.deleted("one")
+      else yield* f.teacher.maintain
+      yield* eventually(() => f.changes.length > before)
+      assert.ok((yield* Effect.flip(f.teacher.view("one"))) instanceof Unavailable)
+      yield* f.teacher.deleted("one")
+      yield* f.teacher.maintain
+      yield* Effect.yieldNow
+      assert.deepEqual(f.changes.slice(before), ["one"])
+    })))
+  }
+})
+
+test("a missed move during the final setting read denies publication and produces no correction write", async () => {
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    const f = yield* setup()
-    f.onSet((key, value) => {
-      if (key.endsWith("/state") && value && typeof value === "object" && "enabled" in value && !("setting" in value))
-        f.sessions.get("one")!.directory = "elsewhere"
-    })
-    assert.ok(Exit.isFailure(yield* Effect.exit(f.teacher.setEnabled("one", false))))
-    assert.equal((yield* f.store.state("one")).enabled, false)
+    const f = fakeHost()
+    const memory = memoryStorage()
+    const settings = createStore(memory.storage)
+    const history = new History()
+    let move = false
+    const teacher = yield* createTeacher(f.host, { ...settings, state: (id) => Effect.gen(function* () {
+      const state = yield* settings.state(id)
+      if (move) f.sessions.get(id)!.directory = "elsewhere"
+      return state
+    }) }, { enabledByDefault: true }, null, { history })
+    yield* teacher.admit(admission(1))
+    yield* eventually(() => f.calls.length === 1)
+    move = true
+    const before = f.changes.length
+    yield* Deferred.succeed(f.calls[0].result, corrected)
+    yield* eventually(() => f.changes.length > before)
+    assert.equal(f.sessions.get("one")!.directory, "elsewhere")
+    assert.equal(history.count("one"), 0)
+    assert.deepEqual(memory.writes, [])
+    assert.deepEqual(f.notifications, [])
   })))
 })
 
-test("notification failure does not reclassify a saved correction as a model failure", async () => {
+test("history reads do not return data to the old workspace when it moves after the initial snapshot", async () => {
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const f = fakeHost()
+    let moveOnRead = false
+    const teacher = yield* createTeacher({ ...f.host, session: (id) => Effect.gen(function* () {
+      const snapshot = yield* f.host.session(id)
+      if (moveOnRead) f.sessions.get(id)!.workspaceID = "other-workspace"
+      return snapshot
+    }) }, createStore(memoryStorage().storage), { enabledByDefault: true })
+    yield* teacher.admit(admission(1))
+    yield* eventually(() => f.calls.length === 1)
+    yield* Deferred.succeed(f.calls[0].result, corrected)
+    yield* settled(teacher)
+    assert.equal((yield* teacher.status("one")).count, 1)
+    moveOnRead = true
+    for (const method of ["list", "view", "status"] as const) {
+      delete f.sessions.get("one")!.workspaceID
+      const reading: Effect.Effect<unknown, unknown> = teacher[method]("one")
+      assert.ok(Exit.isFailure(yield* Effect.exit(reading)))
+    }
+  })))
+})
+
+test("a toggle cannot acknowledge the old owner if the session moved during the authorized write", async () => {
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const f = fakeHost()
+    const store = createStore(memoryStorage().storage)
+    const teacher = yield* createTeacher(f.host, { ...store, commit: (setting) => Effect.gen(function* () {
+      yield* store.commit(setting)
+      f.sessions.get("one")!.directory = "elsewhere"
+    }) }, { enabledByDefault: true })
+    assert.ok(Exit.isFailure(yield* Effect.exit(teacher.setEnabled("one", false))))
+    assert.equal((yield* store.state("one")).enabled, false)
+  })))
+})
+
+test("notification failure leaves the published correction readable and is not a model failure", async () => {
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     const f = fakeHost()
     const teacher = yield* createTeacher({ ...f.host, corrected: () => Effect.fail(new Error("notification unavailable")) },
@@ -511,29 +674,55 @@ test("notification failure does not reclassify a saved correction as a model fai
     const status = yield* teacher.status("one")
     assert.equal(status.count, 1)
     assert.equal(status.error, null)
+    assert.equal((yield* teacher.view("one")).comment?.id, "message-1")
   })))
 })
 
-test("teardown interrupts a held post-save ownership check and rolls back its unpublished record", async () => {
-  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    const f = fakeHost()
-    const memory = memoryStorage()
-    const store = createStore(memory.storage)
-    const atCheck = yield* Deferred.make<void>()
-    let reads = 0
-    const teacher = yield* createTeacher({ ...f.host, session: (id) => Effect.suspend(() => {
-      reads++
-      if (reads === 4) return Deferred.succeed(atCheck, undefined).pipe(Effect.andThen(Effect.never))
-      return f.host.session(id)
-    }) }, store, { enabledByDefault: true })
-    yield* teacher.admit(admission(1))
-    yield* eventually(() => f.calls.length === 1)
-    yield* Deferred.succeed(f.calls[0].result, corrected)
-    yield* Deferred.await(atCheck)
-    yield* teacher.stop()
-    assert.equal((yield* store.state("one")).count, 0)
-    assert.equal(f.notifications.length, 0)
-  })))
+test("revocation cancels a still-undelivered notification without rolling back an authorized comment", async () => {
+  for (const action of ["stop", "move", "observation", "delete"] as const) {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const f = fakeHost()
+      const memory = memoryStorage()
+      const store = createStore(memory.storage)
+      const history = new History()
+      const release = yield* Deferred.make<void>()
+      let sending = false
+      const teacher = yield* createTeacher({ ...f.host, corrected: (...args) => Effect.gen(function* () {
+        sending = true
+        yield* Deferred.await(release)
+        yield* f.host.corrected(...args)
+      }) }, store, { enabledByDefault: true }, null, { history })
+      yield* teacher.setEnabled("one", true)
+      const settingsWrites = [...memory.writes]
+      yield* teacher.admit(admission(1))
+      yield* eventually(() => f.calls.length === 1)
+      yield* Deferred.succeed(f.calls[0].result, corrected)
+      yield* eventually(() => sending)
+      assert.equal(history.count("one"), 1)
+      assert.deepEqual(f.notifications, [])
+      assert.equal((yield* teacher.view("one")).comment?.id, "message-1", "delivery must not lock history reads")
+      if (action === "delete") f.sessions.delete("one")
+      if (action === "move") f.sessions.get("one")!.directory = "elsewhere"
+      const revoke = action === "delete" ? teacher.deleted("one") : action === "move" ? teacher.moved("one")
+        : action === "stop" ? teacher.stop() : teacher.observationLost
+      let acknowledged = false
+      const revoked = yield* revoke.pipe(Effect.tap(() => Effect.sync(() => { acknowledged = true })), Effect.forkScoped)
+      yield* eventually(() => acknowledged)
+      yield* Fiber.join(revoked)
+      yield* Deferred.succeed(release, undefined)
+      if (action === "delete") {
+        assert.equal(history.count("one"), 0)
+        assert.equal((yield* store.state("one")).enabled, undefined)
+      } else {
+        const directory = f.sessions.get("one")!.directory
+        const next = yield* createTeacher({ ...f.host, directory }, store, { enabledByDefault: false }, null, { history })
+        assert.equal((yield* next.view("one")).comment?.id, "message-1")
+        assert.equal((yield* next.status("one")).enabled, true)
+        assert.deepEqual(memory.writes, settingsWrites)
+      }
+      assert.deepEqual(f.notifications, [], `notification delivered after ${action}`)
+    })))
+  }
 })
 
 test("disable during the first session read cannot start generation after that read is released", async () => {
@@ -558,67 +747,102 @@ test("disable during the first session read cannot start generation after that r
   })))
 })
 
-test("provider and storage errors are sanitized status failures rather than prompt or history failures", async () => {
+test("a failed setting read denies generation; setting and provider failures expose no raw data or corrections", async () => {
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    const f = yield* setup()
-    f.onSet((key) => { if (key.includes("/index/")) throw new Error("SECRET_STORAGE") })
-    yield* f.teacher.admit(admission(1))
-    yield* eventually(() => f.calls.length === 1)
-    yield* Deferred.succeed(f.calls[0].result, corrected)
-    yield* eventually(() => f.changes.length >= 2)
-    f.onSet()
-    yield* settled(f.teacher)
-    const storedStatus = yield* f.teacher.status("one")
+    const f = fakeHost()
+    const memory = memoryStorage()
+    let failNextRead = false
+    const store = createStore({ ...memory.storage, get: (key) => Effect.suspend(() => {
+      if (!failNextRead) return memory.storage.get(key)
+      failNextRead = false
+      return Effect.die(new Error("SECRET_STORAGE"))
+    }) })
+    let calls = 0
+    const teacher = yield* createTeacher({ ...f.host, generate: () => Effect.gen(function* () {
+      calls++
+      return yield* Effect.fail(new Error("SECRET_PROVIDER"))
+    }) }, store, { enabledByDefault: true })
+    failNextRead = true
+    yield* teacher.admit(admission(1))
+    yield* settled(teacher)
+    const storedStatus = yield* teacher.status("one")
     assert.match(storedStatus.error!, /storage/)
     assert.ok(!storedStatus.error?.includes("SECRET"))
     assert.equal(storedStatus.count, 0)
-    const failed = yield* createTeacher({ ...f.host, generate: () => Effect.fail(new Error("SECRET_PROVIDER")) }, f.store,
-      { enabledByDefault: true })
-    yield* failed.admit(admission(2))
-    yield* settled(failed)
-    const providerStatus = yield* failed.status("one")
+    assert.equal(calls, 0)
+    yield* teacher.admit(admission(2))
+    yield* settled(teacher)
+    const providerStatus = yield* teacher.status("one")
     assert.match(providerStatus.error!, /provider/)
     assert.ok(!providerStatus.error?.includes("SECRET"))
     assert.equal(providerStatus.count, 0)
+    assert.equal(calls, 1)
     assert.equal(f.notifications.length, 0)
+    assert.deepEqual(memory.writes, [])
   })))
 })
 
-test("bounded maintenance removes missed deletions without accessing deleted sessions or losing moved history", async () => {
+test("bounded maintenance removes settings for deleted sessions and keeps a moved owner's override", async () => {
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     const f = yield* setup()
     for (let i = 0; i < 30; i++) yield* f.store.setEnabled(`deleted-${i}`, false)
     yield* f.store.setEnabled("foreign", true)
     yield* f.teacher.maintain
-    assert.equal([...f.data.keys()].filter((key) => key.startsWith("v1/owners/")).length, 6)
+    assert.equal((yield* f.store.owners()).ids.length, 6)
     yield* f.teacher.maintain
-    assert.deepEqual([...f.data.keys()].filter((key) => key.startsWith("v1/owners/")), ["v1/owners/foreign"])
+    assert.deepEqual((yield* f.store.owners()).ids, ["foreign"])
     assert.equal((yield* f.store.state("foreign")).enabled, true)
     assert.equal(f.calls.length, 0)
-    assert.ok(f.scans.filter((scan) => scan.prefix === "v1/owners/").every((scan) => scan.limit === 25))
+  })))
+})
+
+test("maintenance clears a deleted session's memory-only comments but keeps another session's moved history", async () => {
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const f = yield* setup()
+    yield* f.teacher.admit(admission(1, "one"))
+    yield* f.teacher.admit(admission(2, "two"))
+    yield* eventually(() => f.calls.length === 2)
+    yield* Deferred.succeed(f.calls[0].result, corrected)
+    yield* Deferred.succeed(f.calls[1].result, corrected)
+    yield* settled(f.teacher, "one")
+    yield* settled(f.teacher, "two")
+    assert.equal(f.history.count("one"), 1)
+    assert.equal(f.history.count("two"), 1)
+    f.sessions.delete("one")
+    f.sessions.get("two")!.directory = "elsewhere"
+    yield* f.teacher.maintain
+    assert.equal(f.history.count("one"), 0)
+    assert.equal(f.history.count("two"), 1)
+    yield* f.teacher.stop()
+    assert.deepEqual(f.writes, [])
   })))
 })
 
 test("a stopped activation cannot purge or signal via late event and maintenance callbacks", async () => {
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    const fake = fakeHost()
-    const store = createStore(memoryStorage().storage)
+    const f = yield* setup()
+    yield* f.teacher.admit(admission(1))
+    yield* eventually(() => f.calls.length === 1)
+    yield* Deferred.succeed(f.calls[0].result, corrected)
+    yield* settled(f.teacher)
+    yield* f.teacher.setEnabled("one", false)
+    yield* f.teacher.stop()
+    const before = [...f.changes]
     const entered = yield* Deferred.make<void>()
     const release = yield* Deferred.make<void>()
-    const teacher = yield* createTeacher({ ...fake.host, session: () => Deferred.succeed(entered, undefined).pipe(
+    const teacher = yield* createTeacher({ ...f.host, session: () => Deferred.succeed(entered, undefined).pipe(
       Effect.andThen(Deferred.await(release)), Effect.as(null),
-    ) }, store, { enabledByDefault: true })
-    yield* store.setEnabled("one", false)
+    ) }, f.store, { enabledByDefault: true }, null, { history: f.history })
     const maintenance = yield* teacher.maintain.pipe(Effect.forkScoped)
     yield* Deferred.await(entered)
     yield* teacher.stop()
     yield* Deferred.succeed(release, undefined)
     yield* Fiber.join(maintenance)
-    assert.equal((yield* store.state("one")).enabled, false)
     yield* teacher.deleted("one")
     yield* teacher.moved("one")
-    assert.equal((yield* store.state("one")).enabled, false)
-    assert.deepEqual(fake.changes, [])
+    assert.equal((yield* f.store.state("one")).enabled, false)
+    assert.equal(f.history.count("one"), 1)
+    assert.deepEqual(f.changes, before)
   })))
 })
 
@@ -687,81 +911,6 @@ test("stop and move revoke toggles already holding an old session snapshot", asy
   }
 })
 
-test("failed rollback after the count write cannot resurrect a disabled correction", async () => {
-  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    const f = fakeHost()
-    const memory = memoryStorage()
-    const written = yield* Deferred.make<void>()
-    const release = yield* Deferred.make<void>()
-    let hold = true
-    let refuseRollbackMarker = false
-    const storage = { ...memory.storage, set: (key: string, value: Parameters<typeof memory.storage.set>[1]) => Effect.gen(function* () {
-      const state = value && typeof value === "object" && !Array.isArray(value) ? value : {}
-      if (refuseRollbackMarker && key.endsWith("/state") && "pending" in state && state.pending && "count" in state && state.count === 0)
-        return yield* Effect.die(new Error("rollback marker unavailable"))
-      yield* memory.storage.set(key, value)
-      if (hold && key.endsWith("/state") && "count" in state && state.count === 1) {
-        hold = false
-        yield* Deferred.succeed(written, undefined)
-        yield* Deferred.await(release)
-      }
-    }) }
-    const store = createStore(storage)
-    const teacher = yield* createTeacher(f.host, store, { enabledByDefault: true })
-    yield* teacher.admit(admission(1))
-    yield* eventually(() => f.calls.length === 1)
-    yield* Deferred.succeed(f.calls[0].result, corrected)
-    yield* Deferred.await(written)
-    const disabling = yield* teacher.setEnabled("one", false).pipe(Effect.forkScoped)
-    for (let i = 0; i < 10; i++) yield* Effect.yieldNow
-    refuseRollbackMarker = true
-    yield* Deferred.succeed(release, undefined)
-    const disabled = yield* Fiber.join(disabling)
-    assert.equal(disabled.count, 0)
-    assert.equal(disabled.enabled, false)
-    assert.equal(f.notifications.length, 0)
-    const reopened = createStore(storage)
-    assert.equal((yield* reopened.state("one")).count, 0)
-    assert.deepEqual((yield* reopened.list("one")).items, [])
-  })))
-})
-
-test("a failed post-save ownership rollback stays unreadable until recoverable cleanup succeeds", async () => {
-  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
-    const f = fakeHost()
-    const memory = memoryStorage()
-    let cleanupBroken = false
-    const storage = {
-      ...memory.storage,
-      set: (key: string, value: Parameters<typeof memory.storage.set>[1]) => Effect.suspend(() => {
-        const state = value && typeof value === "object" && !Array.isArray(value) ? value : {}
-        return cleanupBroken && "pending" in state && state.pending ? Effect.die(new Error("rollback marker failed")) : memory.storage.set(key, value)
-      }),
-      remove: (key: string) => cleanupBroken ? Effect.die(new Error("cleanup failed")) : memory.storage.remove(key),
-    }
-    let reads = 0
-    const store = createStore(storage)
-    const teacher = yield* createTeacher({ ...f.host, session: (id) => Effect.gen(function* () {
-      reads++
-      if (reads === 4) {
-        cleanupBroken = true
-        f.sessions.get("one")!.directory = "elsewhere"
-      }
-      return yield* f.host.session(id)
-    }) }, store, { enabledByDefault: true })
-    yield* teacher.admit(admission(1))
-    yield* eventually(() => f.calls.length === 1)
-    yield* Deferred.succeed(f.calls[0].result, corrected)
-    yield* eventually(() => cleanupBroken && f.changes.length >= 2)
-    const reopened = createStore(storage)
-    assert.ok(Exit.isFailure(yield* Effect.exit(reopened.list("one"))))
-    assert.equal(f.notifications.length, 0)
-    cleanupBroken = false
-    assert.equal((yield* reopened.state("one")).count, 0)
-    assert.deepEqual((yield* reopened.list("one")).items, [])
-  })))
-})
-
 test("mention gaps cannot become contiguous correction targets", () => {
   const text = prepareText(admittedText({
     text: "This gives @file advices.",
@@ -780,20 +929,13 @@ test("teardown drains a held provisional toggle write and restores the prior ove
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     const f = fakeHost()
     const memory = memoryStorage()
-    yield* createStore(memory.storage).setEnabled("one", false)
+    const store = createStore(memory.storage)
+    yield* store.setEnabled("one", false)
     const writing = yield* Deferred.make<void>()
     const release = yield* Deferred.make<void>()
-    let hold = true
-    const storage = { ...memory.storage, set: (key: string, value: Parameters<typeof memory.storage.set>[1]) => Effect.gen(function* () {
-      yield* memory.storage.set(key, value)
-      if (hold && value && typeof value === "object" && "setting" in value) {
-        hold = false
-        yield* Deferred.succeed(writing, undefined)
-        yield* Deferred.await(release)
-      }
-    }) }
-    const store = createStore(storage)
-    const teacher = yield* createTeacher(f.host, store, { enabledByDefault: true })
+    const teacher = yield* createTeacher(f.host, { ...store, prepareEnabled: (...args) => store.prepareEnabled(...args).pipe(
+      Effect.tap(() => Deferred.succeed(writing, undefined).pipe(Effect.andThen(Deferred.await(release)))),
+    ) }, { enabledByDefault: true })
     const toggle = yield* teacher.setEnabled("one", true).pipe(Effect.forkScoped)
     yield* Deferred.await(writing)
     let stopped = false
@@ -803,7 +945,7 @@ test("teardown drains a held provisional toggle write and restores the prior ove
     yield* Deferred.succeed(release, undefined)
     yield* Fiber.join(stopping)
     assert.ok(Exit.isFailure(yield* Fiber.await(toggle)))
-    assert.equal((yield* createStore(storage).state("one")).enabled, false)
+    assert.equal((yield* createStore(memory.storage).state("one")).enabled, false)
     assert.equal(f.calls.length, 0)
   })))
 })

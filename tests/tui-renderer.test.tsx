@@ -7,7 +7,7 @@ import type { BoxRenderable, ScrollBoxRenderable, TextRenderable } from "@opentu
 import { HueStep, MarkdownToken, SyntaxToken, parseThemeDocument, resolveThemeDocument } from "@opencode/theme/tui"
 import { Teacher, type TeacherUI } from "../src/ui/teacher.tsx"
 import { TeacherModel } from "../src/ui/model.ts"
-import { comment, deferred, fixture, type View } from "./tui-fixtures.ts"
+import { comment, deferred, fixture, type CommentList, type View } from "./tui-fixtures.ts"
 import plugin from "../tui.ts"
 import type { Context, Destination, KeymapLayer, Page, Route } from "@opencode/plugin/tui/context"
 
@@ -228,26 +228,74 @@ for (const options of [{ empty: true }, { empty: true, disabled: true }, { child
   } else {
     assert.match(text, /No comments yet\./)
     assert.match(text, options.disabled ? /Analysis off/ : /Analysis on/)
+    assert.match(text, /Comments clear on server restart/)
     if (options.error) assert.match(text, /Provider unavailable/)
   }
   assert.doesNotMatch(text, /English is correct/)
 })
 
-test("an unavailable history is not labeled as loading, empty or zero saved", async t => {
+test("an unavailable history is not labeled as loading, empty or zero in server memory", async t => {
   const view = await setup(t, 70, 16, { readError: true })
-  assert.match(view.frame(), /History is unavailable/)
+  assert.match(view.frame(), /Comments are unavailable/)
   assert.doesNotMatch(view.frame(), /Loading/)
   view.remote.list = async () => { throw new Error("offline") }
   await view.key("l")
-  await view.model.refresh()
-  await view.settle()
-  assert.match(view.frame(), /Could not load history/)
-  assert.doesNotMatch(view.frame(), /0 saved|No comments yet|Loading/)
+  assert.match(view.frame(), /Could not load the comment list/)
+  assert.doesNotMatch(view.frame(), /0 in server memory|No comments yet|Loading/)
   view.remote.view = fixture().remote.view
   view.model.changed()
   await view.settle()
-  assert.match(view.frame(), /Could not load history/)
+  assert.match(view.frame(), /Could not load the comment list/)
   assert.doesNotMatch(view.frame(), /No comments yet/)
+})
+
+for (const pane of ["comment", "list"]) test(`an open ${pane} drops its text and count throughout a failed reconnect`, async t => {
+  const view = await setup(t, 80, 18)
+  await view.key("\u001b[5~")
+  const oldView = view.model.state.view!
+  const late = deferred<View>()
+  view.remote.view = () => late.promise
+  const oldRequest = view.model.refresh()
+  if (pane === "list") {
+    await view.key("l")
+    await view.model.page("older")
+    await view.settle()
+    assert.match(view.frame(), /page 2 · 26 in server memory/)
+    assert.match(view.frame(), /Source older-19/)
+  } else {
+    assert.match(view.frame(), /2\/26/)
+    assert.match(view.frame(), /original older-0/)
+  }
+  const nextView = deferred<View>(), nextPage = deferred<CommentList>()
+  view.remote.view = () => nextView.promise
+  view.remote.list = () => nextPage.promise
+  const reconnect = view.model.reconnect()
+  await view.settle()
+  const oldContent = /Source (?:older|newest)|original (?:older|newest)|replacement café|\/26|26 in server memory|page 2|#21/
+  assert.doesNotMatch(view.frame(), oldContent)
+  assert.match(view.frame(), /Loading comments/)
+  nextView.reject(new Error("offline"))
+  nextPage.resolve({ items: [], total: 0, next: null })
+  await reconnect
+  late.resolve(oldView)
+  await oldRequest
+  await view.settle()
+  assert.doesNotMatch(view.frame(), oldContent)
+  assert.doesNotMatch(view.frame(), /No comments yet|0 in server memory|Loading/)
+  assert.match(view.frame(), /Comments are unavailable/)
+  const fresh = fixture([])
+  view.remote.view = fresh.remote.view
+  view.remote.list = fresh.remote.list
+  await view.key("r")
+  assert.match(view.frame(), /No comments yet\./)
+  assert.doesNotMatch(view.frame(), oldContent)
+  if (pane === "list") {
+    assert.match(view.frame(), /page 1 · 0 in server memory/)
+    view.screen.mockInput.pressEscape()
+    await view.settle()
+    assert.doesNotMatch(view.frame(), oldContent)
+    assert.match(view.frame(), /No comments yet\./)
+  }
 })
 
 test("production unmount aborts pending request and revokes input mode", async t => {
@@ -265,17 +313,15 @@ test("production unmount aborts pending request and revokes input mode", async t
   assert.notEqual(view.model.state.view?.comment?.id, "late")
 })
 
-test("public entrypoint follows the host event bus across reconnect and reopens latest without remount", async t => {
-  const f = fixture([comment("saved")])
+async function pluginPage(t: { after(fn: () => void | Promise<void>): void }) {
+  const f = fixture([comment("first")])
   type Listener = (event: unknown) => void | Promise<void>
   const listeners = new Map<string, Listener>()
   let page!: Page, layer!: KeymapLayer
-  let route: Route = { type: "session", sessionID: "session-a" }
-  let destination: Destination | undefined
-  let mode = "base", reads = 0, toasts = 0
+  const host = { route: { type: "session", sessionID: "session-a" } as Route, destination: undefined as Destination | undefined, mode: "base", reads: 0, toasts: 0 }
   const api = {
     theme: themeFixture(),
-    keymap: { layer: (factory: () => KeymapLayer) => { layer = factory() }, mode: { current: () => mode, push: (next: string) => { mode = next; return () => { mode = "base" } } } },
+    keymap: { layer: (factory: () => KeymapLayer) => { layer = factory() }, mode: { current: () => host.mode, push: (next: string) => { host.mode = next; return () => { host.mode = "base" } } } },
     data: {
       on: (name: string, callback: Listener) => {
         assert.ok(!listeners.has(name))
@@ -289,18 +335,30 @@ test("public entrypoint follows the host event bus across reconnect and reopens 
       rpc: () => ({
         view: async (input: { id?: string }, options: { location: { directory: string }; signal: AbortSignal }) => {
           assert.equal(options.location.directory, "source-location")
-          reads++
+          host.reads++
           return f.remote.view(input, options.signal)
         },
+        list: (input: { cursor?: string }, options: { signal: AbortSignal }) => f.remote.list(input.cursor, options.signal),
       }),
     },
     ui: {
-      router: { register: (value: Page) => { page = value; return () => {} }, current: () => route, navigate: (value: Destination) => { destination = value } },
-      toast: { show: () => { toasts++ } },
+      router: { register: (value: Page) => { page = value; return () => {} }, current: () => host.route, navigate: (value: Destination) => { host.destination = value } },
+      toast: { show: () => { host.toasts++ } },
     },
   } as unknown as Context
   const cleanup = await plugin.setup(api)
   t.after(() => cleanup?.())
+  async function open() {
+    const screen = await testRender(() => page.render({ data: { sessionID: "session-a" } }), { width: 80, height: 20 })
+    t.after(() => screen.dispose())
+    const settle = async () => { await new Promise(resolve => setTimeout(resolve, 30)); await screen.renderOnce(); await screen.renderOnce() }
+    return { screen, settle }
+  }
+  return { f, listeners, layer, host, open }
+}
+
+test("public entrypoint preserves live selection, resets on reconnect and forgets a restarted server's rows", async t => {
+  const { f, listeners, layer, host, open } = await pluginPage(t)
   assert.equal(layer.mode, "global")
   assert.equal(layer.commands?.length, 1)
   const command = layer.commands![0]
@@ -309,61 +367,118 @@ test("public entrypoint follows the host event bus across reconnect and reopens 
   assert.equal(command.palette, true)
   assert.equal(command.bind, undefined)
   await command.run()
-  assert.deepEqual(destination, { type: "plugin", name: "english", data: { sessionID: "session-a" } })
-  const screen = await testRender(() => page.render({ data: { sessionID: "session-a" } }), { width: 80, height: 20 })
-  t.after(() => screen.dispose())
-  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 30)); await screen.renderOnce(); await screen.renderOnce() }
+  assert.deepEqual(host.destination, { type: "plugin", name: "english", data: { sessionID: "session-a" } })
+  const { screen, settle } = await open()
   const corrected = async (commentID: string) => {
     const event = { location: { directory: "source-location" }, data: { sessionID: "session-a", sessionTitle: "Source session", commentID } }
     await listeners.get("rpc.english-teacher.corrected")!(event)
   }
   await settle()
-  assert.match(screen.captureCharFrame(), /original saved/)
-  await corrected("before-disconnect")
-  assert.equal(toasts, 1)
-  const before = reads
-  f.data.items.unshift(comment("missed-offline"))
+  assert.match(screen.captureCharFrame(), /original first/)
+  await corrected("first")
+  assert.equal(host.toasts, 1)
+  f.data.items.unshift(comment("next"))
+  const changed = () => listeners.get("rpc.english-teacher.changed")!({ data: { sessionID: "session-a" } })
+  changed()
+  await settle()
+  assert.match(screen.captureCharFrame(), /original first/)
+  assert.match(screen.captureCharFrame(), /2\/2/)
+  const before = host.reads
   const connected = () => listeners.get("server.connected")!({})
   connected()
   await settle()
-  assert.ok(reads > before)
-  assert.match(screen.captureCharFrame(), /original saved/)
-  assert.match(screen.captureCharFrame(), /2\/2/)
-  assert.equal(toasts, 1)
-  await corrected("before-disconnect")
-  assert.equal(toasts, 1)
-  await corrected("after-reconnect")
-  assert.equal(toasts, 2)
+  assert.ok(host.reads > before)
+  assert.match(screen.captureCharFrame(), /original next/)
+  assert.match(screen.captureCharFrame(), /1\/2/)
+  assert.equal(host.toasts, 1)
+  await corrected("first")
+  assert.equal(host.toasts, 1)
+  await corrected("next")
+  assert.equal(host.toasts, 2)
   connected()
   await settle()
-  await corrected("after-reconnect")
-  assert.equal(toasts, 2)
-  await settle()
+  await corrected("next")
+  assert.equal(host.toasts, 2)
+  f.data.items.unshift(comment("latest"))
   const late = deferred<View>()
   const read = f.remote.view
   let pendingSignal: AbortSignal | undefined
   f.remote.view = (selection, signal) => {
-    if (selection.id === "saved") {
+    if (selection.id === "next") {
       pendingSignal = signal
       return late.promise
     }
     return read(selection, signal)
   }
-  listeners.get("rpc.english-teacher.changed")!({ data: { sessionID: "session-a" } })
+  changed()
   await settle()
   assert.ok(pendingSignal)
-  route = { type: "plugin", id: "opencode-english-teacher", name: "english", data: { sessionID: "session-a" } }
+  host.route = { type: "plugin", id: "opencode-english-teacher", name: "english", data: { sessionID: "session-a" } }
   await command.run()
   await settle()
   assert.equal(pendingSignal.aborted, true)
-  assert.match(screen.captureCharFrame(), /original missed-offline/)
-  assert.match(screen.captureCharFrame(), /1\/2/)
-  late.resolve({ status: f.status(), comment: comment("saved"), position: 2, total: 2 })
+  assert.match(screen.captureCharFrame(), /original latest/)
+  assert.match(screen.captureCharFrame(), /1\/3/)
+  late.resolve({ status: f.status(), comment: comment("first"), position: 3, total: 3 })
   await settle()
-  assert.match(screen.captureCharFrame(), /original missed-offline/)
-  assert.equal(toasts, 2)
-  assert.equal(mode, "english-teacher")
-  route = { type: "home" }
+  assert.match(screen.captureCharFrame(), /original latest/)
+  screen.mockInput.pressKey("l")
+  await settle()
+  assert.match(screen.captureCharFrame(), /page 1 · 3 in server memory/)
+  f.data.items = []
+  connected()
+  await settle()
+  assert.match(screen.captureCharFrame(), /page 1 · 0 in server memory/)
+  assert.match(screen.captureCharFrame(), /No comments yet\./)
+  assert.doesNotMatch(screen.captureCharFrame(), /Source (first|next|latest)/)
+  screen.mockInput.pressEscape()
+  await settle()
+  assert.match(screen.captureCharFrame(), /No comments yet\./)
+  assert.doesNotMatch(screen.captureCharFrame(), /original latest|1\/3/)
+  assert.equal(host.toasts, 2)
+  assert.equal(host.mode, "english-teacher")
+  host.route = { type: "home" }
   await command.run()
-  assert.deepEqual(destination, { type: "plugin", name: "english", data: {} })
+  assert.deepEqual(host.destination, { type: "plugin", name: "english", data: {} })
+})
+
+test("native deletion clears only its session's panes immediately, without waiting for the server", async t => {
+  const { f, listeners, host, open } = await pluginPage(t)
+  const { screen, settle } = await open()
+  await settle()
+  assert.match(screen.captureCharFrame(), /original first/)
+  screen.mockInput.pressKey("l")
+  await settle()
+  assert.match(screen.captureCharFrame(), /Source first/)
+  const stale = comment("late-private")
+  const view = deferred<View>(), list = deferred<CommentList>()
+  const signals: AbortSignal[] = []
+  f.remote.view = (_, signal) => { signals.push(signal); return view.promise }
+  f.remote.list = (_, signal) => { signals.push(signal); return list.promise }
+  screen.mockInput.pressKey("r")
+  await settle()
+  assert.equal(signals.length, 2)
+  const deleted = (sessionID: string) => listeners.get("session.deleted")!({ data: { sessionID } })
+  deleted("another-session")
+  await settle()
+  assert.ok(signals.every(signal => !signal.aborted))
+  assert.match(screen.captureCharFrame(), /Source first/)
+  deleted("session-a")
+  assert.ok(signals.every(signal => signal.aborted))
+  await settle()
+  const forgotten = /Source (first|late-private)|original (first|late-private)|Source session|in server memory|1\/1|No comments yet|Loading|r refresh|l list/
+  assert.doesNotMatch(screen.captureCharFrame(), forgotten)
+  assert.match(screen.captureCharFrame(), /source session was deleted/i)
+  view.resolve({ status: f.status(), comment: stale, position: 1, total: 1 })
+  list.resolve({ items: [stale], total: 1, next: null })
+  listeners.get("rpc.english-teacher.changed")!({ data: { sessionID: "session-a" } })
+  listeners.get("server.connected")!({})
+  screen.mockInput.pressKey("l")
+  screen.mockInput.pressKey("r")
+  await settle()
+  assert.equal(signals.length, 2)
+  assert.doesNotMatch(screen.captureCharFrame(), forgotten)
+  screen.mockInput.pressEscape()
+  await settle()
+  assert.deepEqual(host.destination, { type: "home" })
 })

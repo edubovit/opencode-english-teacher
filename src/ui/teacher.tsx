@@ -54,7 +54,8 @@ export function Teacher(props: { api: TeacherUI; model?: TeacherModel; title: st
     const parts = [!value.eligible ? "Unavailable in child sessions" : value.enabled ? "Analysis on" : "Analysis off"]
     if (value.pending) parts.push(`${value.pending} pending`)
     if (state()?.loading) parts.push("Refreshing…")
-    if (state()?.toggling) parts.push("Saving…")
+    if (state()?.toggling) parts.push("Updating…")
+    if (value.eligible) parts.push("Comments clear on server restart")
     return parts.join(" · ")
   }
   useKeyboard(key => {
@@ -84,11 +85,11 @@ export function Teacher(props: { api: TeacherUI; model?: TeacherModel; title: st
 
   return <box id="english-teacher" width="100%" height="100%" flexDirection="column" paddingLeft={1} paddingRight={1} backgroundColor={props.api.theme.background.base}>
     <box id="english-header" flexShrink={0} flexDirection="column">
-      <text id="english-title" fg={props.api.theme.text.base} height={1} truncate><b>English teacher</b>{props.model && !short() && props.title ? ` · ${displayText(props.title)}` : ""}</text>
+      <text id="english-title" fg={props.api.theme.text.base} height={1} truncate><b>English teacher</b>{props.model && !state()?.deleted && !short() && props.title ? ` · ${displayText(props.title)}` : ""}</text>
       <text fg={props.api.theme.text.muted} height={1} truncate>{statusText()}</text>
       <box flexDirection="row" height={1}>
         <text fg={props.api.theme.text.action.primary.base} onMouseDown={() => { if (ownsInput()) back() }}>Esc {isList() ? "back" : "close"}</text>
-        <Show when={props.model}><text fg={props.api.theme.text.action.primary.base} onMouseDown={() => { if (ownsInput()) void props.model?.openList() }}> · l list</text><Show when={status()?.eligible}><text fg={props.api.theme.text.action.primary.base} onMouseDown={() => { if (ownsInput()) void props.model?.toggle() }}>{` · t ${status()?.enabled ? "off" : "on"}`}</text></Show><text fg={props.api.theme.text.action.primary.base} onMouseDown={() => { if (ownsInput()) { void props.model?.refresh(); if (isList()) void props.model?.refreshList() } }}> · r refresh</text></Show>
+        <Show when={props.model && !state()?.deleted}><text fg={props.api.theme.text.action.primary.base} onMouseDown={() => { if (ownsInput()) void props.model?.openList() }}> · l list</text><Show when={status()?.eligible}><text fg={props.api.theme.text.action.primary.base} onMouseDown={() => { if (ownsInput()) void props.model?.toggle() }}>{` · t ${status()?.enabled ? "off" : "on"}`}</text></Show><text fg={props.api.theme.text.action.primary.base} onMouseDown={() => { if (ownsInput()) { void props.model?.refresh(); if (isList()) void props.model?.refreshList() } }}> · r refresh</text></Show>
       </box>
     </box>
     <Show when={error()}>
@@ -100,12 +101,12 @@ export function Teacher(props: { api: TeacherUI; model?: TeacherModel; title: st
         <text id="english-preview" fg={props.api.theme.text.muted} maxHeight={short() ? 1 : 2} wrapMode="word">{displayText(item().preview)}</text>
       </box>}</Show>
       <scrollbox id="english-body" ref={body} flexGrow={1} flexBasis={0} minHeight={0} scrollX={false} contentOptions={{ flexDirection: "column", paddingRight: 1 }} scrollbarOptions={{ trackOptions: { backgroundColor: props.api.theme.background.base, foregroundColor: props.api.theme.scrollbar.base } }}>
-        <Show when={comment()} fallback={<text fg={props.api.theme.text.base} wrapMode="word">{!props.model ? "Open a session first." : !status() ? state()?.error ? "History is unavailable." : "Loading comments…" : !status()!.eligible ? "English analysis is unavailable in child sessions." : "No comments yet."}</text>}>{item => <For each={item().corrections}>{(correction, index) => <text id={`english-correction-${index()}`} flexShrink={0} marginBottom={1} fg={props.api.theme.text.base} wrapMode="word">{`${item().corrections.length > 1 ? `${index() + 1}. ` : ""}"${displayText(correction.original)}" → "${displayText(correction.replacement)}"${correction.explanation ? ` — ${displayText(correction.explanation)}` : ""}`}</text>}</For>}</Show>
+        <Show when={comment()} fallback={<text fg={props.api.theme.text.base} wrapMode="word">{!props.model ? "Open a session first." : !status() ? state()?.error ? "Comments are unavailable." : "Loading comments…" : !status()!.eligible ? "English analysis is unavailable in child sessions." : "No comments yet."}</text>}>{item => <For each={item().corrections}>{(correction, index) => <text id={`english-correction-${index()}`} flexShrink={0} marginBottom={1} fg={props.api.theme.text.base} wrapMode="word">{`${item().corrections.length > 1 ? `${index() + 1}. ` : ""}"${displayText(correction.original)}" → "${displayText(correction.replacement)}"${correction.explanation ? ` — ${displayText(correction.explanation)}` : ""}`}</text>}</For>}</Show>
       </scrollbox>
     </>}>
-      <text fg={props.api.theme.text.muted} height={1} flexShrink={0} truncate>{`Comments${state()?.page ? ` · page ${state()!.pageIndex + 1} · ${state()!.page!.total} saved` : ""}${state()?.listStale ? " · Updated: r refresh" : ""}${state()?.listLoading ? " · Loading…" : ""}`}</text>
+      <text fg={props.api.theme.text.muted} height={1} flexShrink={0} truncate>{`Comments${state()?.page ? ` · page ${state()!.pageIndex + 1} · ${state()!.page!.total} in server memory` : ""}${state()?.listStale ? " · Updated: r refresh" : ""}${state()?.listLoading ? " · Loading…" : ""}`}</text>
       <scrollbox id="english-list" ref={list} onSizeChange={revealSelected} flexGrow={1} flexBasis={0} minHeight={0} scrollX={false} contentOptions={{ flexDirection: "column", paddingRight: 1 }} scrollbarOptions={{ trackOptions: { backgroundColor: props.api.theme.background.base, foregroundColor: props.api.theme.scrollbar.base } }}>
-        <Show when={state()?.page?.items.length} fallback={<text fg={props.api.theme.text.muted}>{state()?.listLoading ? "Loading history…" : state()?.listError ? "History is unavailable." : "No comments yet."}</text>}>
+        <Show when={state()?.page?.items.length} fallback={<text fg={props.api.theme.text.muted}>{state()?.listError ? "Comments are unavailable." : !state()?.page || state()?.listLoading ? "Loading comments…" : "No comments yet."}</text>}>
           <For each={state()?.page?.items}>{(item, index) => <box id={`english-row-${item.id}`} flexShrink={0} flexDirection="column" backgroundColor={index() === state()?.selected ? props.api.theme.background.formfield.selected : props.api.theme.background.base}>
             <text fg={index() === state()?.selected ? props.api.theme.text.formfield.focused : props.api.theme.text.base} maxHeight={2} wrapMode="word">{`${index() === state()?.selected ? "›" : " "} ${displayText(item.preview)}`}</text>
             <text fg={props.api.theme.text.muted} height={1} truncate>{`#${(state()?.pageIndex ?? 0) * 20 + index() + 1} · ${sourceTime(item.sourceTime)}`}</text>

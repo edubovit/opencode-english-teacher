@@ -40,40 +40,53 @@ export function displayText(value: string): string {
 
 export function watchTeacher(
   api: Pick<Context, "client" | "data" | "ui">,
-  changed: (sessionID?: string) => void,
+  events: { changed(sessionID: string): void; deleted(sessionID: string): void; reconnected(): void },
 ): () => void {
-  const seen = new Set<string>()
+  const notices = new Map<string, { scope: AbortController; seen: Set<string> }>()
   let scope = new AbortController()
   const connectedOff = api.data.on("server.connected", () => {
+    if (scope.signal.aborted) return
     scope.abort()
     scope = new AbortController()
-    changed()
+    events.reconnected()
+  })
+  const deletedOff = api.data.on("session.deleted", ({ data: { sessionID } }) => {
+    if (scope.signal.aborted) return
+    notices.get(sessionID)?.scope.abort()
+    notices.delete(sessionID)
+    events.deleted(sessionID)
   })
   const changedOff = api.data.on(`rpc.${EnglishTeacher.id}.changed`, event => {
     const input = EnglishTeacher.events.changed.schema.safeParse(event.data)
-    if (input.success) changed(input.data.sessionID)
+    if (!scope.signal.aborted && input.success) events.changed(input.data.sessionID)
   })
   const correctedOff = api.data.on(`rpc.${EnglishTeacher.id}.corrected`, async event => {
     const input = EnglishTeacher.events.corrected.schema.safeParse(event.data)
-    if (!input.success) return
+    if (scope.signal.aborted || !input.success) return
     const { sessionID, commentID, sessionTitle } = input.data
-    const key = JSON.stringify([sessionID, commentID])
-    if (scope.signal.aborted || seen.has(key)) return
-    const signal = AbortSignal.any([scope.signal, AbortSignal.timeout(15_000)])
+    let notice = notices.get(sessionID)
+    if (!notice) {
+      notice = { scope: new AbortController(), seen: new Set() }
+      notices.set(sessionID, notice)
+    }
+    if (notice.seen.has(commentID)) return
+    const signal = AbortSignal.any([scope.signal, notice.scope.signal, AbortSignal.timeout(15_000)])
     const session = await api.client.session.get({ sessionID }, { signal }).catch(() => undefined)
-    if (!session || signal.aborted || seen.has(key) || session.parentID || session.location.directory !== event.location.directory) return
+    if (!session || signal.aborted || notice.seen.has(commentID) || session.parentID || session.location.directory !== event.location.directory) return
     api.ui.toast.show({
       title: `English teacher · ${displayText(session.title || sessionTitle || sessionID).slice(0, 80)}`,
-      message: "New comment saved. Open this session and use /english.",
+      message: "New comment available. Open this session and use /english.",
       sessionID,
       variant: "info",
       duration: 5000,
     })
-    seen.add(key)
+    notice.seen.add(commentID)
   })
   return () => {
     scope.abort()
+    notices.clear()
     connectedOff()
+    deletedOff()
     changedOff()
     correctedOff()
   }
