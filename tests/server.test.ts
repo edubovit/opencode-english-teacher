@@ -51,7 +51,7 @@ test("mention redaction does not mistake terminal editor offsets for UTF-16 slic
     "@file [omitted] gives advices.")
 })
 
-test("native automation, goal kickoffs and daily memory transcripts are not writing samples", () => {
+test("native automation, goal kickoffs, maintenance transcripts and command templates are not writing samples", () => {
   const event = (text: string, metadata = {}) => ({
     type: "session.inbox.enqueued", created: 100, location: { directory: "project" }, durable: { seq: 21 },
     data: { sessionID: "one", inboxID: "message", item: { type: "user", payload: { text, metadata } } },
@@ -61,10 +61,42 @@ test("native automation, goal kickoffs and daily memory transcripts are not writ
     { source: "goal", goalID: "goal" }]) {
     assert.equal(admissionFromEvent(event(text, metadata), "project"), undefined)
   }
-  assert.equal(admissionFromEvent(event("Daily memory maintenance. Nobody is watching; don't ask questions.\n\n" +
-    "Work only inside the home workspace.\n\n<conversations>\n<conversation title=\"Private\">\n" +
-    "user: confidential previous message\nassistant: confidential response\n</conversation>\n</conversations>"), "project"), undefined)
+  for (const opening of [
+    "Daily memory maintenance. Nobody is watching; don't ask questions.",
+    "Daily maintenance of your personal workspace. Nobody is watching; don't ask questions.",
+  ]) {
+    assert.equal(admissionFromEvent(event(`${opening}\n\nWork only inside the home workspace.\n\n` +
+      "<conversations>\n<conversation title=\"Private\">\nuser: confidential previous message\n" +
+      "assistant: confidential response\n</conversation>\n</conversations>"), "project"), undefined)
+  }
+  for (const template of [
+    "Create or update `AGENTS.md` for this repository.\n\nThe goal is a compact instruction file that helps future OpenCode sessions avoid mistakes and ramp up quickly.",
+    "You are a code reviewer. Your job is to review code changes and provide actionable feedback.\r\n\r\n---\r\n\r\nInput: this commit",
+    "Manage this project's automations.\n\nRequest: list my timers",
+  ]) assert.equal(admissionFromEvent(event(template), "project"), undefined)
+  const prose = "Create or update `AGENTS.md` for this repository.\n\nThis gives advices."
+  assert.equal(admissionFromEvent(event(prose), "project")?.text, prose)
   assert.equal(admissionFromEvent(event(text, { editor: "tui", automation: false }), "project")?.text, text)
+})
+
+test("a maintenance session remains excluded if a prompt hook changes the generated text", async () => {
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const f = fakeHost()
+    const ctx = {
+      location: { directory: "project" },
+      session: { get: () => Effect.succeed({
+        id: "one", location: { directory: "project" }, model, metadata: { homeMemoryMaintenance: true },
+      }) },
+    }
+    const { session } = makeHost(ctx as unknown as Parameters<typeof makeHost>[0])
+    const teacher = yield* createTeacher({ ...f.host, session }, createStore(memoryStorage().storage), { enabledByDefault: true })
+    yield* teacher.admit(admission(1))
+    const status = yield* teacher.status("one")
+    assert.equal(status.eligible, false)
+    assert.equal(status.enabled, false)
+    assert.deepEqual(f.calls, [])
+    assert.ok(Exit.isFailure(yield* Effect.exit(teacher.setEnabled("one", true))))
+  })))
 })
 
 test("inherited and configured models must be in the enabled chat catalog; neither falls back", async () => {
@@ -74,7 +106,7 @@ test("inherited and configured models must be in the enabled chat catalog; neith
     location: { directory: "project" },
     model: { list: () => Effect.sync(() => {
       lists++
-      return { data: [{ providerID: "other", id: "source-fast" }, model] }
+      return { data: [{ providerID: "other", id: "source-fast" }, { ...model, variants: [{ id: "low" }] }] }
     }) },
     experimental: { generate: { text: (input: { model: typeof model }) => Effect.sync(() => {
       sent.push({ ...input.model })
@@ -102,7 +134,64 @@ test("inherited and configured models must be in the enabled chat catalog; neith
     yield* settled(explicit)
     assert.match((yield* explicit.status("one")).error!, /model.*unavailable/)
     assert.deepEqual(sent, [{ ...model, variant: "default" }])
-    assert.equal(lists, 3, "each selection performs one catalog lookup")
+    assert.equal(lists, 4, "an enabled inherited selection is checked again at dispatch")
+    f.sessions.get("one")!.model = { ...model, variant: "removed" }
+    yield* teacher.admit(admission(4))
+    yield* settled(teacher)
+    assert.match((yield* teacher.status("one")).error!, /variant.*unavailable/)
+    assert.equal(sent.length, 1)
+    const override = yield* createTeacher(testHost, createStore(memoryStorage().storage), { enabledByDefault: true, variant: "low" })
+    yield* override.admit(admission(5))
+    yield* settled(override)
+    assert.deepEqual(sent.at(-1), model, "validate the selected variant, not the one the teacher overrides")
+  })))
+})
+
+test("a frozen inherited model or variant disabled during the queue wait cannot receive prose", async () => {
+  for (const disabled of ["model", "variant"] as const) {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const f = fakeHost()
+      let available = [{ ...model, variants: [{ id: "low" }] }]
+      const ctx = { location: { directory: "project" }, model: { list: () => Effect.succeed({ data: available }) } }
+      const { sourceModel, checkModel } = makeHost(ctx as unknown as Parameters<typeof makeHost>[0])
+      const release = yield* Deferred.make<void>()
+      let calls = 0
+      const teacher = yield* createTeacher({ ...f.host, sourceModel, checkModel, generate: () => Effect.gen(function* () {
+        calls++
+        yield* Deferred.await(release)
+        return clean
+      }) }, createStore(memoryStorage().storage), { enabledByDefault: true }, null, { concurrency: 1 })
+      yield* teacher.admit(admission(1))
+      yield* eventually(() => calls === 1)
+      yield* teacher.admit(admission(2, "two"))
+      assert.equal((yield* teacher.status("two")).pending, 1)
+      available = disabled === "model" ? [] : [{ ...model, variants: [] }]
+      yield* Deferred.succeed(release, undefined)
+      yield* settled(teacher, "two")
+      assert.equal(calls, 1)
+      assert.match((yield* teacher.status("two")).error!, /model or variant is unavailable/)
+    })))
+  }
+})
+
+test("a replacement activation can opt out while the old owner is still reading instructions", async () => {
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const f = fakeHost()
+    const store = createStore(memoryStorage().storage)
+    const entered = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<string>()
+    let sent = false
+    const old = yield* createTeacher({ ...f.host,
+      instructions: () => Deferred.succeed(entered, undefined).pipe(Effect.andThen(Deferred.await(release))),
+      generate: () => Effect.sync(() => { sent = true; return clean }),
+    }, store, { enabledByDefault: true })
+    yield* old.admit(admission(1))
+    yield* Deferred.await(entered)
+    const replacement = yield* createTeacher(f.host, store, { enabledByDefault: true })
+    assert.equal((yield* replacement.setEnabled("one", false)).enabled, false)
+    yield* Deferred.succeed(release, "Private teacher instructions.")
+    yield* settled(old)
+    assert.equal(sent, false)
   })))
 })
 
@@ -374,9 +463,9 @@ test("model and variant are frozen before queue wait; explicit override requires
   })))
 })
 
-test("source-model adapter follows explicit session, selected/default agent and location default selection", async () => {
+test("source-model adapter follows explicit session, agent, last step and location default precedence", async () => {
   await Effect.runPromise(Effect.gen(function* () {
-    const standard = { providerID: "test", id: "default", package: "test", capabilities: { input: ["text"], output: ["text"] } }
+    const standard = { providerID: "test", id: "default", package: "test", variants: [], capabilities: { input: ["text"], output: ["text"] } }
     const agentModel = { providerID: "test", id: "agent", variant: "high" }
     const catalog: Catalog = {
       agents: () => Effect.succeed([{ id: "configured-default", model: agentModel }, { id: "other" }]),
@@ -384,11 +473,12 @@ test("source-model adapter follows explicit session, selected/default agent and 
       defaultModel: () => Effect.succeed(standard),
     }
     const session = { id: "one", directory: "project" }
-    assert.deepEqual(yield* resolveSourceModel({ ...session, model }, catalog), model)
-    assert.deepEqual(yield* resolveSourceModel(session, catalog), agentModel)
+    assert.deepEqual(yield* resolveSourceModel({ ...session, model }, catalog, agentModel), model)
+    assert.deepEqual(yield* resolveSourceModel(session, catalog, model), agentModel)
+    assert.deepEqual(yield* resolveSourceModel({ ...session, agent: "other" }, catalog, model), model)
     assert.deepEqual(yield* resolveSourceModel({ ...session, agent: "other" }, catalog), { providerID: "test", id: "default" })
     const absentAgent = { ...catalog, models: () => Effect.succeed([standard]) }
-    assert.deepEqual(yield* resolveSourceModel(session, absentAgent), { providerID: "test", id: "default" })
+    assert.deepEqual(yield* resolveSourceModel(session, absentAgent, model), { providerID: "test", id: "default" })
     const missing = { ...catalog, agents: () => Effect.succeed([]), models: () => Effect.succeed([]), defaultModel: () => Effect.succeed(undefined) }
     assert.ok(Exit.isFailure(yield* Effect.exit(resolveSourceModel(session, missing))))
   }))
@@ -938,12 +1028,16 @@ test("teardown drains a held provisional toggle write and restores the prior ove
     ) }, { enabledByDefault: true })
     const toggle = yield* teacher.setEnabled("one", true).pipe(Effect.forkScoped)
     yield* Deferred.await(writing)
-    let stopped = false
-    const stopping = yield* teacher.stop().pipe(Effect.tap(() => Effect.sync(() => { stopped = true })), Effect.forkScoped)
+    let stopped = 0
+    const stop = teacher.stop().pipe(Effect.tap(() => Effect.sync(() => { stopped++ })), Effect.forkScoped)
+    const shutdown = yield* stop
+    const unload = yield* stop
     for (let i = 0; i < 10; i++) yield* Effect.yieldNow
-    assert.equal(stopped, false, "teardown must drain in-flight owned storage writes")
+    assert.equal(stopped, 0, "shutdown and scope teardown must both drain in-flight owned storage writes")
     yield* Deferred.succeed(release, undefined)
-    yield* Fiber.join(stopping)
+    yield* Fiber.join(shutdown)
+    yield* Fiber.join(unload)
+    assert.equal(stopped, 2)
     assert.ok(Exit.isFailure(yield* Fiber.await(toggle)))
     assert.equal((yield* createStore(memory.storage).state("one")).enabled, false)
     assert.equal(f.calls.length, 0)

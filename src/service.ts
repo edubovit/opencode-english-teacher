@@ -1,4 +1,4 @@
-import { Cause, Clock, Effect, Exit, Fiber, Scope, Semaphore } from "effect"
+import { Cause, Clock, Deferred, Effect, Exit, Fiber, Scope, Semaphore } from "effect"
 import { AnalysisError, makePrompt, parseCorrections, prepareText, previewText } from "./analysis.ts"
 import { selectModel, type Options } from "./config.ts"
 import { PROTOCOL_VERSION, type ModelRef, type Status } from "./contracts.ts"
@@ -17,8 +17,13 @@ export interface SessionSnapshot {
   workspaceID?: string
   title?: string
   parentID?: string
+  homeMemoryMaintenance?: boolean
   agent?: string
   model?: ModelRef
+}
+
+function isEligible(session: SessionSnapshot) {
+  return !session.parentID && !session.homeMemoryMaintenance
 }
 
 export interface Admission {
@@ -28,6 +33,7 @@ export interface Admission {
   sourceTime: number
   text: string
   sourceLength?: number
+  previousModel?: ModelRef
   directory: string
   workspaceID?: string
 }
@@ -36,7 +42,7 @@ export interface TeacherHost {
   directory: string
   workspaceID?: string
   session: (id: string) => Effect.Effect<SessionSnapshot | null, unknown>
-  sourceModel: (session: SessionSnapshot) => Effect.Effect<ModelRef, unknown>
+  sourceModel: (session: SessionSnapshot, previous?: ModelRef) => Effect.Effect<ModelRef, unknown>
   checkModel: (model: ModelRef) => Effect.Effect<void, unknown>
   instructions: () => Effect.Effect<string, unknown>
   generate: (prompt: string, model: ModelRef) => Effect.Effect<string, unknown>
@@ -104,7 +110,14 @@ export const createTeacher = Effect.fnUntraced(function* (
   let maintenanceCursor: string | undefined
   let historyOwners: IterableIterator<string> | undefined
 
-  const changed = (id: string) => host.changed(id).pipe(Effect.catchCause(() => Effect.void))
+  const changed = Effect.fnUntraced(function* (id: string) {
+    if (!active) return
+    // A slow client must not hold a session reservation or a job's uninterruptible finalizer.
+    yield* host.changed(id).pipe(
+      Effect.catchCause(() => Effect.void),
+      Effect.forkIn(scope, { startImmediately: true, uninterruptible: false }),
+    )
+  })
   const sameLocation = (location: { directory: string; workspaceID?: string }) =>
     location.directory === host.directory && location.workspaceID === host.workspaceID
   const epoch = (id: string) => epochs.get(id) ?? 0
@@ -121,7 +134,7 @@ export const createTeacher = Effect.fnUntraced(function* (
     history.clear(id)
     seen.delete(id)
     errors.delete(id)
-    if (hadComments) yield* changed(id).pipe(Effect.forkIn(scope))
+    if (hadComments) yield* changed(id)
     yield* store.purge(id)
   })
 
@@ -162,7 +175,7 @@ export const createTeacher = Effect.fnUntraced(function* (
 
   const statusInside = Effect.fnUntraced(function* (session: SessionSnapshot): Effect.fn.Return<Status, StoreError> {
     const state = yield* store.state(session.id)
-    const eligible = !session.parentID
+    const eligible = isEligible(session)
     return {
       protocol: PROTOCOL_VERSION,
       sessionID: session.id,
@@ -205,16 +218,25 @@ export const createTeacher = Effect.fnUntraced(function* (
     })).pipe(Effect.catchCause(() => Effect.void))
   })
 
+  const revalidate = Effect.fnUntraced(function* (job: Job, session: SessionSnapshot, model?: ModelRef) {
+    if (!options || !live(job) || !isEligible(session)) return false
+    const state = yield* store.state(job.admission.sessionID)
+    if (!live(job) || !(state.enabled ?? options.enabledByDefault)) return false
+    if (model) yield* host.checkModel(model)
+    const owner = yield* owned(job.admission.sessionID, job.epoch)
+    return live(job) && isEligible(owner)
+  })
+
   const run = Effect.fnUntraced(function* (job: Job) {
     const { admission } = job
     const decision = yield* job.decision.run(Effect.gen(function* () {
       const snapshot = yield* owned(admission.sessionID, job.epoch)
-      if (!live(job) || snapshot.parentID) return null
+      if (!live(job) || !isEligible(snapshot)) return null
       const state = yield* store.state(admission.sessionID)
       if (!live(job) || !options || !(state.enabled ?? options.enabledByDefault)) return null
       const text = prepareText(admission.text)
       if (!text) return null
-      const source = options.model ? undefined : yield* host.sourceModel(snapshot)
+      const source = options.model ? undefined : yield* host.sourceModel(snapshot, admission.previousModel)
       if (!live(job)) return null
       return { text, model: selectModel(options, source) }
     }))
@@ -224,17 +246,17 @@ export const createTeacher = Effect.fnUntraced(function* (
       if (!live(job)) return
       const instructions = yield* host.instructions()
       if (!live(job)) return
-      if (options.model) yield* host.checkModel(model)
-      const current = yield* withSession(admission.sessionID, Effect.succeed)
-      if (current.parentID || !live(job)) return
-      const output = yield* host.generate(makePrompt(text, instructions), model)
+      const request = yield* withSession(admission.sessionID, (session) => Effect.gen(function* () {
+        if (!(yield* revalidate(job, session, model))) return
+        // Start under the same reservation as the opt-out check, then release it for the provider wait.
+        return yield* host.generate(makePrompt(text, instructions), model).pipe(Effect.forkChild({ startImmediately: true }))
+      }))
+      if (!request) return
+      const output = yield* Fiber.join(request)
       if (!live(job)) return
       const corrections = parseCorrections(output, text)
       return yield* withSession(admission.sessionID, (session) => Effect.gen(function* () {
-        const state = yield* store.state(admission.sessionID)
-        if (!live(job) || session.parentID || !(state.enabled ?? options.enabledByDefault)) return
-        const owner = yield* owned(admission.sessionID, job.epoch)
-        if (owner.parentID || !live(job)) return
+        if (!(yield* revalidate(job, session))) return
         job.settled = true
         setError(admission, null)
         if (!corrections.length) return
@@ -251,7 +273,7 @@ export const createTeacher = Effect.fnUntraced(function* (
     }))
     if (published && live(job)) {
       yield* withSession(admission.sessionID, Effect.succeed).pipe(
-        Effect.flatMap(owner => live(job) && !owner.parentID
+        Effect.flatMap(owner => live(job) && isEligible(owner)
           ? host.corrected(admission.sessionID, admission.id, owner.title || "Untitled session")
           : Effect.void),
         Effect.catchCause(() => Effect.void),
@@ -307,14 +329,14 @@ export const createTeacher = Effect.fnUntraced(function* (
       const work = reservation.run(Effect.uninterruptibleMask((restore) => Effect.gen(function* () {
         const session = yield* restore(owned(sessionID, control.epoch))
         if (!controlLive(control)) return yield* Effect.fail(new Unavailable())
-        if (session.parentID) return yield* Effect.fail(new Unavailable("English analysis is unavailable in child sessions."))
+        if (!isEligible(session)) return yield* Effect.fail(new Unavailable("English analysis is unavailable in child or memory maintenance sessions."))
         if (!options || observationError) return yield* Effect.fail(new Unavailable(configError ?? observationError ?? undefined))
         let prepared: SessionState | null = null
         return yield* Effect.gen(function* () {
           prepared = yield* store.prepareEnabled(sessionID, enabled, () => controlLive(control))
           if (!prepared || !controlLive(control)) return yield* Effect.fail(new Unavailable())
           const current = yield* restore(owned(sessionID, control.epoch))
-          if (!controlLive(control) || current.parentID) return yield* Effect.fail(new Unavailable())
+          if (!controlLive(control) || !isEligible(current)) return yield* Effect.fail(new Unavailable())
           control.settled = true
           yield* store.commit(prepared)
           if (!controlLive(control)) return yield* Effect.fail(new Unavailable())
@@ -354,11 +376,13 @@ export const createTeacher = Effect.fnUntraced(function* (
     yield* changed(sessionID)
   })
 
+  const stopped = yield* Deferred.make<void>()
   const stop = Effect.fnUntraced(function* () {
+    if (!active) return yield* Deferred.await(stopped)
     active = false
     revoke(undefined, true)
-    yield* Scope.close(scope, Exit.void)
-  })
+    yield* Scope.close(scope, Exit.void).pipe(Effect.ensuring(Deferred.succeed(stopped, undefined)))
+  }, Effect.uninterruptible)
   yield* Effect.addFinalizer(stop)
 
   return {
@@ -393,6 +417,7 @@ export const createTeacher = Effect.fnUntraced(function* (
       maintenanceCursor = page.next
     }),
     observationLost: Effect.gen(function* () {
+      if (!active) return
       observationError = "English analysis is suspended because event observation stopped. Reload the plugin."
       const affected = [...new Set([...jobs].map((job) => job.admission.sessionID))]
       yield* interrupt(revoke(undefined, true))

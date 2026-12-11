@@ -29,6 +29,7 @@ export class TeacherModel {
   private refreshQueued = false
   private changes = 0
   private cursors: (string | undefined)[] = [undefined]
+  private viewRequest?: AbortController
   private pageRequest?: AbortController
 
   constructor(private remote: TeacherRemote) {}
@@ -51,6 +52,7 @@ export class TeacherModel {
   private reset(error?: string, deleted = false) {
     this.scope.abort()
     this.scope = new AbortController()
+    this.viewRequest = undefined
     this.pageRequest = undefined
     this.cursors = [undefined]
     this.refreshQueued = false
@@ -98,8 +100,12 @@ export class TeacherModel {
   }
 
   private async load(selection: Selection) {
-    const { signal } = this.scope
-    if (signal.aborted || this.state.loading || this.state.toggling) return
+    if (this.scope.signal.aborted || this.state.toggling) return
+    // Refreshes queue while loading, but explicit navigation supersedes a pending read.
+    this.viewRequest?.abort()
+    const request = new AbortController()
+    this.viewRequest = request
+    const signal = AbortSignal.any([request.signal, this.scope.signal])
     const total = this.knownTotal()
     this.update({ loading: true, error: undefined })
     let view: View
@@ -110,11 +116,14 @@ export class TeacherModel {
       if (selection.direction && unavailable(error)) return this.reconnect()
       this.reset("Could not load comments. Press r to retry; check the server plugin and connection.")
       return
+    } finally {
+      if (this.viewRequest === request) this.viewRequest = undefined
     }
     if (signal.aborted) return
     const lostSelection = selection.id !== undefined && !selection.direction && view.comment?.id !== selection.id
     if (view.total < total || lostSelection) return this.reconnect()
-    this.update({ view, loading: false })
+    const page = this.state.page
+    this.update({ view, loading: false, listStale: this.state.listStale || !!page && view.total > page.total })
     this.flush()
   }
 
@@ -145,9 +154,10 @@ export class TeacherModel {
   }
 
   async openList() {
-    if (this.scope.signal.aborted) return
+    if (this.scope.signal.aborted || this.state.listLoading) return
+    const { page, pageIndex, selected, listStale } = this.state
     this.update({ mode: "list" })
-    if (!this.state.page) await this.loadPage(0)
+    if (!page || listStale) await this.loadPage(pageIndex, false, page?.items[selected]?.id)
   }
 
   back() {
@@ -208,7 +218,7 @@ export class TeacherModel {
 
   async openSelected() {
     const item = this.state.page?.items[this.state.selected]
-    if (!item || this.state.listLoading || this.state.loading || this.state.toggling) return
+    if (!item || this.state.mode !== "list" || this.state.listLoading || this.state.toggling) return
     this.back()
     await this.load({ id: item.id })
   }

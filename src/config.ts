@@ -37,9 +37,11 @@ export function parseOptions(raw: unknown): Options {
 export function selectModel(options: Options, sessionModel?: ModelRef): ModelRef {
   const model = options.model ?? sessionModel
   if (!model) throw new ConfigError("The session has no available model for English analysis.")
+  const variant = options.variant ?? model.variant
+  if (variant === "") throw new ConfigError("The selected model variant is empty.")
   return {
     providerID: model.providerID,
     id: model.id,
-    ...((options.variant ?? model.variant) ? { variant: options.variant ?? model.variant } : {}),
+    ...(variant === undefined ? {} : { variant }),
   }
 }

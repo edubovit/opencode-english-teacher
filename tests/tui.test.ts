@@ -84,6 +84,55 @@ test("bounded history pages select, return to prior comment, preserve identity o
   model.dispose()
 })
 
+test("reopening a hidden list picks up changes discovered by live and manual refreshes", async () => {
+  const { data, remote } = fixture([])
+  const model = new TeacherModel(remote)
+  await model.refresh()
+  await model.openList()
+  model.back()
+  data.items.unshift(comment("first"))
+  model.changed()
+  await new Promise(resolve => setImmediate(resolve))
+  await model.openList()
+  assert.deepEqual(model.state.page?.items.map(item => item.id), ["first"])
+  model.back()
+  data.items.unshift(comment("second"))
+  await model.refresh()
+  await model.openList()
+  assert.deepEqual(model.state.page?.items.map(item => item.id), ["second", "first"])
+  assert.equal(model.state.page?.items[model.state.selected].id, "first")
+  assert.equal(model.state.listStale, false)
+  model.dispose()
+})
+
+test("an in-flight status refresh does not swallow explicit comment navigation", async () => {
+  const { remote } = fixture()
+  const model = new TeacherModel(remote)
+  await model.refresh()
+  const original = remote.view
+  for (const action of ["page", "enter"]) {
+    if (action === "enter") {
+      await model.openList()
+      await model.select(1)
+    }
+    const late = deferred<View>()
+    const before = model.state.view!
+    let signal!: AbortSignal
+    remote.view = (_, request) => { signal = request; return late.promise }
+    const updating = model.refresh()
+    remote.view = original
+    if (action === "page") await model.navigate("older")
+    else await model.openSelected()
+    assert.equal(signal.aborted, true)
+    late.resolve(before)
+    await updating
+    assert.equal(model.state.mode, "comment")
+    assert.equal(model.state.view?.comment?.id, "older")
+    await model.navigate("newer")
+  }
+  model.dispose()
+})
+
 test("back/dispose cancels pending reads and prevents late state publication", async () => {
   const { remote, status } = fixture()
   const model = new TeacherModel(remote)
@@ -327,10 +376,12 @@ test("live cross-session toasts deduplicate, validate ownership, do not navigate
   const toasts: unknown[] = []
   const changes: string[] = []
   const deletions: string[] = []
+  const moves: string[] = []
   let connections = 0
   let parentID: string | undefined
+  let homeMemoryMaintenance = false
   let directory = "project"
-  const session = () => ({ parentID, location: { directory }, title: "Another session" })
+  const session = () => ({ parentID, location: { directory }, title: "Another session", metadata: { homeMemoryMaintenance } })
   let get = async () => session()
   const lookups = new Map<string, AbortSignal>()
   const api = {
@@ -341,6 +392,7 @@ test("live cross-session toasts deduplicate, validate ownership, do not navigate
   const stop = watchTeacher(api, {
     changed: id => changes.push(id),
     deleted: id => deletions.push(id),
+    moved: id => moves.push(id),
     reconnected: () => { connections++ },
   })
   const corrected = (id: string, sessionID = "other-session") => listeners.get("rpc.english-teacher.corrected")!({ location: { directory: "project" }, data: { sessionID, commentID: id, sessionTitle: "Fallback" } })
@@ -351,6 +403,9 @@ test("live cross-session toasts deduplicate, validate ownership, do not navigate
   parentID = "parent"
   await corrected("child")
   parentID = undefined
+  homeMemoryMaintenance = true
+  await corrected("maintenance")
+  homeMemoryMaintenance = false
   directory = "moved"
   await corrected("moved")
   assert.equal(toasts.length, 1)
@@ -372,6 +427,17 @@ test("live cross-session toasts deduplicate, validate ownership, do not navigate
   await corrected("late")
   await corrected("moved")
   assert.equal(toasts.length, 3, "Only displayed notifications should be remembered across reconnects")
+  const stale = deferred<ReturnType<typeof session>>()
+  get = () => stale.promise
+  const moving = corrected("during-move")
+  listeners.get("session.moved")!({ data: { sessionID: "other-session", location: { directory: "destination" } } })
+  assert.deepEqual(moves, ["other-session"])
+  assert.equal(lookups.get("other-session")?.aborted, true)
+  stale.resolve(session())
+  await moving
+  get = async () => session()
+  await corrected("one")
+  assert.equal(toasts.length, 3, "Moving cancels old lookups but retains the displayed IDs")
   const lookup = deferred<ReturnType<typeof session>>()
   get = () => lookup.promise
   const both = [corrected("new", "deleted-session"), corrected("new", "other-session")]

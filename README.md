@@ -12,7 +12,7 @@ Analysis consumes additional model usage, including when no correction is return
 
 ## Install from a checkout
 
-Use OpenCode 2.4.3. Later V2 versions need their own compatibility check. Building from a checkout needs Node 24 or newer.
+Use OpenCode 2.5.1. Later V2 versions need their own compatibility check. Building from a checkout needs Node 24 or newer.
 
 **Upgrading from a version that saved corrections?** This version removes old correction records and previews when it loads, without importing them. It keeps explicit session on/off choices. Update any other registration on the same server that still runs the old plugin; it can still write corrections.
 
@@ -46,7 +46,7 @@ OpenCode watches configuration changes. Use `/reload` if necessary. The package 
 
 This repository does not publish or install a registry release automatically. To distribute a local package, use `npm pack`; the package exports the same server and TUI entrypoints.
 
-If installing the tarball as a dependency, check the [dependency advisories](docs/contributing/DEVELOPMENT.md#dependency-audit). npm does not apply this checkout's security overrides to a consuming project.
+If installing the tarball as a dependency, check the [dependency advisories](docs/contributing/DEVELOPMENT.md#dependency-audit). npm does not apply this checkout's `glob` override to a consuming project.
 
 ## Use
 
@@ -85,6 +85,8 @@ Model selection:
 - Variant only: session model with the configured variant.
 - Both: configured model and variant.
 
+If the session has no explicit model, the teacher uses the agent's available model, then the last model it observed running in that session, then the location default. It never searches the transcript for an earlier model. After a reload, move, or committed revert, the default can therefore differ from the coding assistant's choice. Set `model` to always use a specific provider and model.
+
 Set `"enabledByDefault": false` to require enabling analysis in each session. Explicit session choices survive changes to this default. Unknown or invalid options suspend analysis and display an error; they do not silently fall back.
 
 ## Customize the teacher
@@ -98,7 +100,7 @@ Use nonblank UTF-8 text, at most 64 KiB. Invalid/unreadable files produce an ana
 ## Boundaries
 
 - Only new messages observed while the plugin is active and enabled are checked. No history backfill or replay of interrupted jobs.
-- All child sessions are excluded, including human messages typed directly into them. The teacher skips recognized OpenCode automation, goal kickoff, and daily memory maintenance prompts. Other automated prompts in root sessions may be indistinguishable from human input.
+- Child sessions and OpenCode's memory maintenance sessions are excluded. The teacher also skips recognized automations, goal kickoffs, and built-in command templates such as `/review` and `/init`. Other generated prompts in root sessions may be indistinguishable from human input.
 - Other languages and obvious copied text, code, logs, and quotations are not correction targets. Unmarked pasted prose cannot reliably be distinguished from original writing.
 - Comments describe the submitted text. Native undo does not rewrite teaching history. Forks start with their own settings and no copied teacher history.
 - Analysis failures appear in `/english`, not as corrections. A failed request does not mean the English is correct.

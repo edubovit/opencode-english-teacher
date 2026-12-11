@@ -3,12 +3,13 @@ import { test } from "node:test"
 import { createSignal } from "solid-js"
 import { testRender } from "@opentui/solid"
 import { KeyCodes } from "@opentui/core/testing"
-import type { BoxRenderable, ScrollBoxRenderable, TextRenderable } from "@opentui/core"
+import { KeyEvent, parseKeypress, type BoxRenderable, type ScrollBoxRenderable, type TextRenderable } from "@opentui/core"
 import { HueStep, MarkdownToken, SyntaxToken, parseThemeDocument, resolveThemeDocument } from "@opencode/theme/tui"
 import { Teacher, type TeacherUI } from "../src/ui/teacher.tsx"
 import { TeacherModel } from "../src/ui/model.ts"
 import { comment, deferred, fixture, type CommentList, type View } from "./tui-fixtures.ts"
 import plugin from "../tui.ts"
+import sourcePlugin from "../src/tui.tsx"
 import type { Context, Destination, KeymapLayer, Page, Route } from "@opencode/plugin/tui/context"
 
 function themeFixture(mode: "dark" | "light" = "dark") {
@@ -139,6 +140,47 @@ test("production history arrows, pagination, Enter and Escape preserve comment s
   await view.until(() => view.closed() === 1)
 })
 
+test("Escape from history returns to the same scroll position in a long comment", async t => {
+  const view = await setup(t, 60, 16)
+  const body = () => view.screen.renderer.root.findDescendantById("english-body") as ScrollBoxRenderable
+  for (let n = 0; n < 4; n++) await view.key(KeyCodes.ARROW_DOWN)
+  const scroll = body().scrollTop
+  assert.ok(scroll > 0)
+  await view.key("l")
+  await view.key(KeyCodes.ARROW_DOWN)
+  await view.key(KeyCodes.ESCAPE)
+  assert.equal(body().scrollTop, scroll)
+  await view.key("\u001b[5~")
+  assert.equal(body().scrollTop, 0)
+})
+
+test("refreshing a history page keeps the same selected row in view after an insertion", async t => {
+  const view = await setup(t, 60, 14)
+  await view.key("l")
+  for (let i = 0; i < 7; i++) await view.key(KeyCodes.ARROW_DOWN)
+  const id = view.model.state.page!.items[view.model.state.selected].id
+  view.data.items.unshift(comment("arrival"))
+  await view.key("r")
+  assert.equal(view.model.state.page!.items[view.model.state.selected].id, id)
+  const list = view.screen.renderer.root.findDescendantById("english-list") as ScrollBoxRenderable
+  const row = view.screen.renderer.root.findDescendantById(`english-row-${id}`) as BoxRenderable
+  assert.ok(row.y >= list.viewport.y && row.y + row.height <= list.viewport.y + list.viewport.height, view.frame())
+})
+
+test("a short narrow terminal still has room to scroll corrections alongside an error", async t => {
+  const view = await setup(t, 32, 8, { error: "English analysis failed. Check model availability, credentials, and provider status." })
+  const body = view.screen.renderer.root.findDescendantById("english-body") as ScrollBoxRenderable
+  assert.ok(body.viewport.height > 0, view.frame())
+  assert.match(view.frame(), /Esc\s+l list\s+t off\s+r refresh/)
+  assert.match(view.frame(), /English analysis failed/)
+  assert.match(view.frame(), /1\. "original newest/)
+  await view.key(KeyCodes.ARROW_DOWN)
+  assert.ok(body.scrollTop > 0)
+  body.scrollTo(Infinity)
+  await view.settle()
+  assert.match(view.frame(), /END-4/)
+})
+
 test("native modal mode blocks every teacher navigation and toggle without changing selection", async t => {
   const view = await setup(t)
   view.setMode("modal")
@@ -224,6 +266,7 @@ for (const options of [{ empty: true }, { empty: true, disabled: true }, { child
   }
   else if (options.child) {
     assert.match(text, /unavailable in child sessions/i)
+    assert.match(text.replace(/\s+/g, " "), /memory maintenance sessions/)
     assert.doesNotMatch(text, /t off|t on/)
   } else {
     assert.match(text, /No comments yet\./)
@@ -313,12 +356,12 @@ test("production unmount aborts pending request and revokes input mode", async t
   assert.notEqual(view.model.state.view?.comment?.id, "late")
 })
 
-async function pluginPage(t: { after(fn: () => void | Promise<void>): void }) {
+async function pluginPage(t: { after(fn: () => void | Promise<void>): void }, entrypoint = plugin) {
   const f = fixture([comment("first")])
   type Listener = (event: unknown) => void | Promise<void>
   const listeners = new Map<string, Listener>()
   let page!: Page, layer!: KeymapLayer
-  const host = { route: { type: "session", sessionID: "session-a" } as Route, destination: undefined as Destination | undefined, mode: "base", reads: 0, toasts: 0 }
+  const host = { route: { type: "session", sessionID: "session-a" } as Route, destination: undefined as Destination | undefined, mode: "base", reads: 0, toasts: 0, directory: "source-location" }
   const api = {
     theme: themeFixture(),
     keymap: { layer: (factory: () => KeymapLayer) => { layer = factory() }, mode: { current: () => host.mode, push: (next: string) => { host.mode = next; return () => { host.mode = "base" } } } },
@@ -331,10 +374,10 @@ async function pluginPage(t: { after(fn: () => void | Promise<void>): void }) {
       session: { get: () => ({ title: "Source session" }) },
     },
     client: {
-      session: { get: async () => ({ location: { directory: "source-location" } }) },
+      session: { get: async () => ({ location: { directory: host.directory } }) },
       rpc: () => ({
         view: async (input: { id?: string }, options: { location: { directory: string }; signal: AbortSignal }) => {
-          assert.equal(options.location.directory, "source-location")
+          assert.equal(options.location.directory, host.directory)
           host.reads++
           return f.remote.view(input, options.signal)
         },
@@ -346,7 +389,7 @@ async function pluginPage(t: { after(fn: () => void | Promise<void>): void }) {
       toast: { show: () => { host.toasts++ } },
     },
   } as unknown as Context
-  const cleanup = await plugin.setup(api)
+  const cleanup = await entrypoint.setup(api)
   t.after(() => cleanup?.())
   async function open() {
     const screen = await testRender(() => page.render({ data: { sessionID: "session-a" } }), { width: 80, height: 20 })
@@ -354,8 +397,74 @@ async function pluginPage(t: { after(fn: () => void | Promise<void>): void }) {
     const settle = async () => { await new Promise(resolve => setTimeout(resolve, 30)); await screen.renderOnce(); await screen.renderOnce() }
     return { screen, settle }
   }
-  return { f, listeners, layer, host, open }
+  return { f, listeners, layer, host, open, cleanup }
 }
+
+for (const stage of ["command", "subscription"]) test(`a failed ${stage} registration leaves no live listeners`, async () => {
+  const listeners = new Set<string>()
+  const api = {
+    ui: { router: { register: () => () => {} } },
+    data: {
+      on: (name: string) => {
+        if (stage === "subscription" && listeners.size === 2) throw Error("registration failed")
+        listeners.add(name)
+        return () => listeners.delete(name)
+      },
+    },
+    keymap: { layer: () => { if (stage === "command") throw Error("registration failed") } },
+  } as unknown as Context
+  await assert.rejects(async () => sourcePlugin.setup(api), /registration failed/)
+  assert.equal(listeners.size, 0)
+})
+
+test("configured command keys yield to native modes and teardown releases a still-mounted page", async t => {
+  const { host, layer, open, cleanup, listeners } = await pluginPage(t, sourcePlugin)
+  const command = layer.commands![0]
+  const event = new KeyEvent(parseKeypress(KeyCodes.F6)!)
+  host.mode = "modal"
+  assert.equal(command.run(undefined, event), false)
+  assert.equal(host.destination, undefined)
+  host.mode = "base"
+  await command.run(undefined, event)
+  assert.deepEqual(host.destination, { type: "plugin", name: "english", data: { sessionID: "session-a" } })
+  const { screen, settle } = await open()
+  await settle()
+  assert.equal(host.mode, "english-teacher")
+  await cleanup?.()
+  await settle()
+  assert.equal(host.mode, "base")
+  assert.equal(listeners.size, 0)
+  assert.doesNotMatch(screen.captureCharFrame(), /original first/)
+})
+
+test("session moves revoke old reads and reload only the affected page at its new location", async t => {
+  const { host, f, open, listeners } = await pluginPage(t, sourcePlugin)
+  const { screen, settle } = await open()
+  await settle()
+  screen.mockInput.pressKey("l")
+  await settle()
+  assert.match(screen.captureCharFrame(), /Source first/)
+  const late = deferred<View>()
+  const original = f.remote.view
+  let signal!: AbortSignal
+  f.remote.view = (_, request) => { signal = request; return late.promise }
+  listeners.get("rpc.english-teacher.changed")!({ data: { sessionID: "session-a" } })
+  await settle()
+  const move = (sessionID: string) => listeners.get("session.moved")!({ data: { sessionID, location: { directory: "destination" } } })
+  move("other-session")
+  assert.equal(signal.aborted, false)
+  f.remote.view = original
+  host.directory = "destination"
+  f.data.items = [comment("destination")]
+  move("session-a")
+  assert.equal(signal.aborted, true)
+  late.resolve({ status: f.status(), comment: comment("first"), position: 1, total: 1 })
+  await settle()
+  assert.match(screen.captureCharFrame(), /Source destination/)
+  screen.mockInput.pressEscape()
+  await settle()
+  assert.match(screen.captureCharFrame(), /original destination/)
+})
 
 test("public entrypoint preserves live selection, resets on reconnect and forgets a restarted server's rows", async t => {
   const { f, listeners, layer, host, open } = await pluginPage(t)

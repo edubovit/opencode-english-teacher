@@ -16,8 +16,8 @@ import { PLUGIN_ID, type Correction } from "../src/contracts.ts"
 
 export const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 export const providerID = "english-smoke-fixture"
-const hostVersion = "2.4.3"
-const hostRevision = "4e517ca4987fd57daffef1b47dd16c31c165b114"
+const hostVersion = "2.5.1"
+const hostRevision = "d98c6c183c72d0f9aa66108721b2a27c04936df2"
 const headerEvidence = {
   revision: hostRevision,
   session: `https://github.com/anomalyco/opencode/blob/${hostRevision}/packages/core/src/session/model-request.ts`,
@@ -157,6 +157,12 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
       let text = "Synthetic assistant response. ASSISTANT_CONTEXT_SENTINEL."
       let marker: string | undefined
       if (captured.kind === "teacher") {
+        for (const header of [
+          "x-opencode-session-id", "x-opencode-parent-session-id", "x-opencode-project",
+          "x-session-affinity", "x-session-id", "x-parent-session-id",
+        ]) {
+          assert.equal(request.headers[header], undefined, `Teacher received coding context in ${header}`)
+        }
         assert.equal(wire.messages.length, 1, "Teacher received conversation context")
         assert.equal(wire.messages[0].role, "user", "Teacher has an unexpected role")
         assert.ok(typeof wire.messages[0].content === "string" || (Array.isArray(wire.messages[0].content)

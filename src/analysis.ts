@@ -2,8 +2,8 @@ import { AnalysisSchema, type Correction } from "./contracts.ts"
 
 const omitted = "[omitted]"
 const controls = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu
-const technical = /(?:https?:\/\/|www\.)[^\s<>]+|\b[A-Za-z]:[\\/][^\s<>]+|(?<!\w)(?:\.{0,2}\/|~\/)[\w./\\-]+|(?<![\w.:/\\-])(?:[\w.-]+[/\\])+[\w./\\-]+|\b[\w]+(?:_[\w]+)+\b|\b[a-z]+(?:[A-Z][a-z0-9]+)+\b/gu
-const logLine = /^(?:\d{4}-\d\d-\d\d[T ][\d:.+-]+|\[?(?:INFO|DEBUG|WARN(?:ING)?|ERROR|TRACE|FATAL)\]?[: ]|Traceback \(|\s*File ".+", line \d+|\s*at [\w.$]+\s*\(|(?:\w*Error|Exception):|\s*(?:PS [^>]*>|\$)\s)/u
+const technical = /(?:https?:\/\/|www\.|\b[A-Za-z]:[\\/]|\\\\)[^\s<>]+|(?<!\w)(?:\.{0,2}\/|~\/)[\w./\\-]+|(?<![\w.:/\\-])(?:[\w.-]+[/\\])+[\w./\\-]+|\b[\w]+(?:_[\w]+)+\b|\b[a-z]+(?:[A-Z][a-z0-9]+)+\b/gu
+const logLine = /^\s*(?:\d{4}-\d\d-\d\d[T ][\d:.+-]+|\[?(?:INFO|DEBUG|WARN(?:ING)?|ERROR|TRACE|FATAL)\]?[: ]|Traceback \(|File ".+", line \d+|at [\w.$]+\s*\(|(?:\w*Error|Exception):|(?:PS [^>]*>|\$)\s)/u
 const codeLine = /^\s*(?:import .+ from ["']|(?:const|let|var) [\w$]+\s*=|(?:export )?(?:async )?function \w+\(|(?:class|def) \w+\s*[(:(])/u
 const quoteIntro = /^\s*(?:(?:copied|pasted|quoted)(?: (?:text|excerpt))?(?: from .+)?|excerpt(?: from .+)?|stack trace|log output|terminal output):\s*$/iu
 
@@ -15,30 +15,61 @@ export class AnalysisError extends Error {
 }
 
 export function safeText(text: string): string {
-  return text.replace(/\r\n?/g, "\n").replace(controls, "")
+  return text.replace(/\r\n?/g, "\n").replace(/(?:\u001b\[|\u009b)[\d;:]*m/gu, "").replace(controls, "")
+}
+
+const listMarker = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/u
+
+function columns(prefix: string) {
+  return prefix.replaceAll("\t", "    ").length
+}
+
+function listPosition(line: string, indents: number[]) {
+  const indent = columns(line.match(/^[ \t]*/u)![0])
+  while (indents.length && indent < indents.at(-1)!) indents.pop()
+  const parent = indents.at(-1) ?? 0
+  if (indent >= parent + 4) return { base: parent, indentedCode: true }
+  const marker = line.match(listMarker)
+  if (marker) indents.push(columns(marker[0]))
+  return { base: indents.at(-1) ?? 0, indentedCode: false }
 }
 
 function withoutCodeBlocks(text: string): string {
-  const opening = /^( {0,3}(?:(?:[-*+]|\d+[.)]) +)?)(`{3,}|~{3,})[^\n]*|<(pre|code)\b[^<>]*>/gimu
+  // Hide literal tags in inline examples without breaking a surrounding multiline code span.
+  text = text.replace(/^.*<(?:pre|code)\b.*$/gimu, line => replaceInlineCode(line, span => span.replaceAll("<", " ")))
+  const opening = /^([ \t]*(?:(?:[-*+]|\d+[.)])[ \t]+)?)(`{3,}|~{3,})[^\n]*|<(pre|code)\b[^<>]*>/gimu
+  const listIndents: number[] = []
   let cursor = 0
   let result = ""
   let match: RegExpExecArray | null
   while ((match = opening.exec(text))) {
+    const before = text.slice(cursor, match.index)
+    result += before
+    for (const line of before.split("\n")) {
+      if (line.trim()) listPosition(line, listIndents)
+    }
     const fence = match[2]
     const prefix = match[1] ?? ""
+    const position = fence ? listPosition(prefix, listIndents) : undefined
+    if (position?.indentedCode || (fence?.startsWith("`") && match[0].includes(fence, prefix.length + fence.length))) {
+      result += match[0]
+      cursor = opening.lastIndex
+      continue
+    }
     const closing = fence
-      ? new RegExp(`^ {0,${prefix.trim() ? prefix.length + 3 : 3}}${fence[0]}{${fence.length},}[^\\S\\n]*$`, "gmu")
+      ? new RegExp(`^([ \\t]*)${fence[0]}{${fence.length},}[^\\S\\n]*$`, "gmu")
       : new RegExp(`</${match[3]}\\s*>`, "giu")
     closing.lastIndex = opening.lastIndex
-    const end = closing.exec(text)
-    result += text.slice(cursor, match.index) + prefix + omitted
+    let end = closing.exec(text)
+    while (end && position && columns(end[1]) > position.base + 3) end = closing.exec(text)
+    result += prefix + omitted
     cursor = end ? closing.lastIndex : text.length
     opening.lastIndex = cursor
   }
   return result + text.slice(cursor)
 }
 
-function withoutInlineCode(paragraph: string): string {
+function replaceInlineCode(paragraph: string, replace: (span: string) => string = () => omitted): string {
   if (!paragraph.includes("`")) return paragraph
   const runs = Array.from(paragraph.matchAll(/`+/g))
   const next = new Map<number, number>()
@@ -54,34 +85,37 @@ function withoutInlineCode(paragraph: string): string {
   for (let i = 0; i < runs.length; i++) {
     const end = close.get(i)
     if (end === undefined) continue
-    result += paragraph.slice(cursor, runs[i].index) + omitted
+    const start = runs[i].index
+    result += paragraph.slice(cursor, start)
     cursor = runs[end].index + runs[end][0].length
+    result += replace(paragraph.slice(start, cursor))
     i = end
   }
   return result + paragraph.slice(cursor)
 }
 
-const listMarker = /^(\s*)(?:[-*+]|\d+[.)])\s+/u
-const reference = /^ {0,3}\[[^\[\]]+\]:[ \t]*\S/u
+const link = /(!?)\[([^\[\]\n]*)\]\((?:[^()\n]|\([^()\n]*\))*\)/gu
+const referenceLink = /(!?)\[(?!omitted\])([^\[\]\n]*)\]\[(?!omitted\])[^\[\]\n]*\]/gu
+const reference = /^ {0,3}\[[^\[\]]+\]:[ \t]*(\S.*)?$/u
+const referenceDestination = /^[ \t]*(?:<[^<>]+>|\S+)(?:[ \t]+["'(].*)?[ \t]*$/u
 const referenceTitle = /^\s*(?:"[^"]*"|'[^']*'|\([^()]*\))\s*$/u
+
+function linkLabel(_match: string, image: string, label: string) {
+  return image || label === "omitted" ? omitted : label
+}
 
 function proseLines(raw: string): string[] {
   const lines = withoutCodeBlocks(safeText(raw)).split("\n")
   const paragraphs: string[] = []
   let paragraph: string[] = []
   const flush = () => {
-    if (paragraph.length) paragraphs.push(withoutInlineCode(paragraph.join("\n")))
+    if (paragraph.length) paragraphs.push(replaceInlineCode(paragraph.join("\n")))
     paragraph = []
   }
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]
-    if (reference.test(line)) {
+  for (const line of lines) {
+    if (!line.trim() || line.trim() === omitted || /^\s*>|^ {0,3}#{1,6}(?:\s|$)/u.test(line) || quoteIntro.test(line)) {
       flush()
-      paragraphs.push(omitted)
-      if (referenceTitle.test(lines[i + 1] ?? "")) i++
-    } else if (!line.trim() || line.trim() === omitted || /^\s*>|^ {0,3}#{1,6}(?:\s|$)/u.test(line) || quoteIntro.test(line)) {
-      flush()
-      paragraphs.push(withoutInlineCode(line))
+      paragraphs.push(replaceInlineCode(line))
     } else {
       if (listMarker.test(line)) flush()
       paragraph.push(line)
@@ -100,10 +134,18 @@ export function prepareText(raw: string): string {
   }
   const lines = proseLines(raw)
   const selected: string[] = []
-  const lists: { indent: number; content: number }[] = []
+  const listIndents: number[] = []
   let copied = false
   let diff = false
-  for (const [index, line] of lines.entries()) {
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index]
+    const definition = line.replaceAll(omitted, "…").match(reference)
+    if (definition && (definition[1] || referenceDestination.test(lines[index + 1] ?? ""))) {
+      if (!definition[1]) index++
+      if (referenceTitle.test(lines[index + 1] ?? "")) index++
+      selected.push("")
+      continue
+    }
     if (line.trim() === omitted) {
       selected.push("")
       continue
@@ -114,13 +156,7 @@ export function prepareText(raw: string): string {
       selected.push("")
       continue
     }
-    const indentation = line.match(/^\s*/u)![0].replaceAll("\t", "    ").length
-    const list = line.match(listMarker)
-    if (list) {
-      while (lists.length && lists.at(-1)!.indent >= indentation) lists.pop()
-      lists.push({ indent: indentation, content: list[0].replaceAll("\t", "    ").length })
-    } else if (lists.length && indentation < lists[0].content) lists.length = 0
-    const continuation = lists.some(item => indentation >= item.content && indentation < item.content + 4)
+    const { indentedCode } = listPosition(line, listIndents)
     if (quoteIntro.test(line)) {
       copied = true
       selected.push("")
@@ -128,12 +164,11 @@ export function prepareText(raw: string): string {
     }
     if (/^(?:diff --git |index [\da-f]+\.\.|@@ )/u.test(line) ||
       (line.startsWith("--- ") && lines[index + 1]?.startsWith("+++ "))) diff = true
-    if (copied || diff || /^\s*>/u.test(line) || logLine.test(line) || codeLine.test(line) ||
-      (/^(?: {4}|\t)/u.test(line) && !list && !continuation)) {
+    if (copied || diff || indentedCode || /^\s*>/u.test(line) || logLine.test(line) || codeLine.test(line)) {
       selected.push("")
       continue
     }
-    const labels = line.replace(/!?\[([^\[\]\n]*)\]\([^\n()]*\)/gu, (_, label: string) => label === "omitted" ? omitted : label)
+    const labels = line.replace(link, linkLabel).replace(referenceLink, linkLabel)
     const prose = labels.replace(technical, omitted)
     selected.push(/\p{Script=Latin}/u.test(prose.replaceAll(omitted, "")) ? prose : "")
   }
@@ -141,7 +176,9 @@ export function prepareText(raw: string): string {
 }
 
 export function previewText(text: string): string {
-  return safeText(text).replace(/\s+/gu, " ").trim().slice(0, 240).replace(/[\ud800-\udbff]$/u, "")
+  const preview = safeText(text).replace(/\s+/gu, " ").trim().slice(0, 240).replace(/[\ud800-\udbff]$/u, "")
+  // Bun can otherwise retain the entire input behind the short slice in history.
+  return Array.from(preview).join("")
 }
 
 export const DEFAULT_TEACHER_PROMPT = `You are an English writing teacher, not a coding assistant.

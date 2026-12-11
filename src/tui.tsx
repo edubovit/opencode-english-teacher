@@ -3,7 +3,7 @@ import { createSignal, onCleanup, Show } from "solid-js"
 import { PLUGIN_ID } from "./contracts.ts"
 import { teacherRemote, watchTeacher } from "./ui/client.ts"
 import { TeacherModel } from "./ui/model.ts"
-import { Teacher } from "./ui/teacher.tsx"
+import { INPUT_MODE, Teacher } from "./ui/teacher.tsx"
 
 const PAGE = "english"
 
@@ -27,11 +27,6 @@ export default Plugin.define({
         }} />
       }}</Show>,
     })
-    const stopWatching = watchTeacher(api, {
-      changed(sessionID) { for (const [model, id] of views) if (id === sessionID) model.changed() },
-      deleted(sessionID) { for (const [model, id] of views) if (id === sessionID) model.deleted() },
-      reconnected() { for (const model of views.keys()) void model.reconnect() },
-    })
     api.keymap.layer(() => ({
       mode: "global",
       commands: [{
@@ -40,8 +35,14 @@ export default Plugin.define({
         group: "Session",
         palette: true,
         slash: { name: "english" },
-        run() {
+        run(_input, key) {
           if (disposed) return
+          // The global layer also receives user-configured bindings in native dialogs.
+          if (key) {
+            const mode = api.keymap.mode.current()
+            if (mode !== "base" && mode !== INPUT_MODE) return false
+            if (key.repeated) return
+          }
           const route = api.ui.router.current()
           if (route.type === "plugin" && route.id === PLUGIN_ID && route.name === PAGE) {
             setOpening(value => value + 1)
@@ -52,11 +53,16 @@ export default Plugin.define({
         },
       }],
     }))
+    const stopWatching = watchTeacher(api, {
+      changed(sessionID) { for (const [model, id] of views) if (id === sessionID) model.changed() },
+      deleted(sessionID) { for (const [model, id] of views) if (id === sessionID) model.deleted() },
+      moved(sessionID) { for (const [model, id] of views) if (id === sessionID) void model.reconnect() },
+      reconnected() { for (const model of views.keys()) void model.reconnect() },
+    })
     return () => {
       disposed = true
       stopWatching()
-      for (const model of views.keys()) model.dispose()
-      views.clear()
+      setOpening(0)
       routeOff()
     }
   },

@@ -24,6 +24,9 @@ test("variant-only and combined overrides", () => {
     providerID: "openai", id: "gpt-6.1-terra", variant: "low",
   })
   assert.equal(parseOptions({ enabledByDefault: false }).enabledByDefault, false)
+  const empty = { ...session, variant: "" }
+  assert.throws(() => selectModel(parseOptions({}), empty), ConfigError)
+  assert.deepEqual(selectModel(parseOptions({ variant: "default" }), empty), { ...session, variant: "default" })
 })
 
 test("malformed and unknown options are rejected without echoing their values", () => {

@@ -126,16 +126,25 @@ try {
   const settingsOnly = pluginKV()
   assert.ok(settingsOnly !== beforeToggle, "Missing positive control: explicit setting in private plugin KV")
   const firstWire = await analyze(root, "The orchard example gives advices.", [correction], {
-    text: 'The orchard example gives advices.\n`Copied multiline\nsecret code phrase`\n[link]: /private "private reference title"',
+    text: [
+      "The orchard example gives advices.",
+      "`Copied multiline\nsecret code phrase`",
+      '[link]:\n  /private\n  "private reference title"',
+      '![private image description](report_(1).jpg "private title")',
+      "  [ERROR] private diagnostic",
+      "- `sample`\n    ~~~text\n    private list code\n    ~~~",
+    ].join("\n"),
     files: [{ uri: png, name: "ATTACHMENT_SENTINEL.png", description: "ATTACHMENT_SENTINEL description" }],
   })
-  assert.doesNotMatch(JSON.stringify(firstWire.wire), /secret code phrase|private reference title/)
+  const excluded = ["secret code phrase", "private reference title", "private image description", "private title", "private diagnostic", "private list code"]
+  const teacherText = JSON.stringify(firstWire.wire)
+  for (const sentinel of excluded) assert.ok(!teacherText.includes(sentinel), `Teacher received excluded text: ${sentinel}`)
   assert.equal(firstWire.wire.model, "source")
   assert.equal(firstWire.wire.reasoning_effort, "high")
   const coding = test.requests.filter(request => request.sessionID === root).at(-1)!
   const codingText = JSON.stringify(coding.wire)
   assert.ok(coding.wire.tools?.length, "Isolation control missing: coding tools")
-  for (const sentinel of ["PRIOR_CONTEXT_SENTINEL", "ASSISTANT_CONTEXT_SENTINEL", "REPOSITORY_INSTRUCTIONS_SENTINEL", "image_url", "secret code phrase", "private reference title"]) {
+  for (const sentinel of ["PRIOR_CONTEXT_SENTINEL", "ASSISTANT_CONTEXT_SENTINEL", "REPOSITORY_INSTRUCTIONS_SENTINEL", "image_url", ...excluded]) {
     assert.ok(codingText.includes(sentinel), `Isolation control missing from coding request: ${sentinel}`)
   }
   const first = (await view(root)).comment!
@@ -191,11 +200,34 @@ try {
   await assertSilent(() => prompt(root, "The synthetic automation task gives advices.", { metadata: { automation: { id: "fixture", run: 1 } } }))
   await assertSilent(() => prompt(root, "The synthetic goal kickoff gives advices.", { metadata: { source: "goal", goalID: "fixture" } }))
   await assertSilent(() => prompt(root, "Daily memory maintenance. Nobody is watching; don't ask questions.\n\nSynthetic transcript with English prose."))
+
+  // OpenCode 2.5.1's home-memory plugin marks the session, not the queued prompt.
+  const maintenance = await test.client.session.create({
+    title: "Memory maintenance", location: { directory: test.workspace }, metadata: { homeMemoryMaintenance: true },
+  })
+  await test.client.session.update({ sessionID: maintenance.id, archived: true })
+  const transcript = "The synthetic private transcript gives advices."
+  const maintenancePrompt = "Daily maintenance of your personal workspace. Nobody is watching; don't ask questions.\n\n" +
+    `<conversations>\n<conversation title="Synthetic">\nuser: ${transcript}\n</conversation>\n</conversations>`
+  await assertSilent(() => prompt(maintenance.id, maintenancePrompt, { delivery: "queue" }))
+  assert.ok(test.requests.some(request => request.sessionID === maintenance.id && JSON.stringify(request.wire).includes(transcript)),
+    "Missing positive control: maintenance transcript did not reach the coding assistant")
+  assert.equal((await status(maintenance.id)).eligible, false)
+  await assert.rejects(toggle(maintenance.id, true), unavailable)
+
+  await assertSilent(async () => {
+    const sessionID = await create("native review command")
+    await test.client.session.command({ sessionID, name: "review", text: "Synthetic command argument." })
+    await test.client.session.wait({ sessionID })
+    assert.equal((await test.client.session.get({ sessionID })).outcome, "succeeded")
+    const review = test.requests.find(request => request.sessionID === sessionID)
+    assert.ok(review && JSON.stringify(review.wire).includes("You are a code reviewer."), "Missing native /review template on coding wire")
+  })
   await assertSilent(() => prompt(root, "", { files: [{ uri: png, name: "ATTACHMENT_SENTINEL.png" }] }))
   const fork = await test.client.session.fork({ sessionID: root })
   assert.equal((await status(fork.id)).count, 0)
   await assertSilent(() => status(fork.id))
-  test.checks.push("child, synthetic, code-only, non-English and attachment-only admissions skip analysis; tagged automation/goal and daily-memory-shaped inputs are silent; fork has no inherited history or backfill")
+  test.checks.push("child, synthetic, code-only, non-English and attachment-only admissions skip analysis; tagged automation/goal, native /review, legacy and 2.5.1 home-memory prompts are silent; fork has no inherited history or backfill")
 
   test.stage("admissions during active assistant work and source-order navigation")
   const busy = await create("busy session")
@@ -268,16 +300,26 @@ try {
   assert.deepEqual(await test.client.session.context({ sessionID: busy }), independentTranscript)
   test.checks.push("installed session deletion interrupts held teacher work; native SessionNotFound confirms deletion; no late correction event, readable comment or retry; independent history/transcript unchanged")
 
-  test.stage("implicit selected-agent and location-default models")
-  for (const [agent, label, expected] of [
+  test.stage("implicit selected-agent, previous assistant and location-default models")
+  for (const [agent, label, expected, initialAgent] of [
     ["fixture-agent", "selected agent", { providerID, id: "teacher", variant: "low" }],
+    ["fixture-default", "previous assistant", { providerID, id: "teacher", variant: "low" }, "fixture-agent"],
     ["fixture-default", "location default", { providerID, id: "source" }],
   ] as const) {
     const agentInfo = (await test.client.agent.get({ agentID: agent, location: { directory: test.workspace } })).data
     if (agent === "fixture-agent") assert.deepEqual(agentInfo.model, expected)
     else assert.equal(agentInfo.model, undefined)
-    const session = await test.client.session.create({ title: `Synthetic implicit ${label}`, agent, location: { directory: test.workspace } })
+    const session = await test.client.session.create({ title: `Synthetic implicit ${label}`, agent: initialAgent ?? agent, location: { directory: test.workspace } })
     assert.equal(session.model, undefined, "Implicit-model fixture unexpectedly has an explicit session model")
+    if (initialAgent) {
+      await analyze(session.id, "The earlier sycamore example gives advices.")
+      const previous = (await test.client.session.context({ sessionID: session.id })).findLast(message => message.type === "assistant")
+      assert.deepEqual(previous?.model, expected)
+      await test.client.session.switchAgent({ sessionID: session.id, agent })
+      const switched = await test.client.session.get({ sessionID: session.id })
+      assert.equal(switched.agent, agent)
+      assert.equal(switched.model, undefined, "Agent switch unexpectedly set an explicit session model")
+    }
     const request = await analyze(session.id, `The implicit ${label} example gives advices.`)
     assert.deepEqual((await view(session.id)).comment!.model, expected)
     assert.equal(request.wire.model, expected.id)
@@ -289,7 +331,7 @@ try {
     assert.equal(after.agent, agent)
     assert.equal(after.model, undefined, "Teacher wrote an implicit model into session selection")
   }
-  test.checks.push("sessions without explicit model inherit selected-agent model/variant or location default; teacher and coding wire agree; session model/agent unchanged")
+  test.checks.push("sessions without explicit model inherit selected-agent model/variant, previous assistant after agent switch, or location default; teacher and coding wire agree; session model/agent unchanged")
 
   test.stage("all model/variant overrides and invalid configuration")
   const serverPID = (await test.client.server.info()).pid
@@ -345,20 +387,37 @@ try {
   assert.equal((await test.rpc.list({ sessionID: busy, cursor: page.next!, limit: 1 }, test.rpcOptions)).items[0].id, older.comment!.id)
   test.checks.push("four model/variant combinations verified on wire and in comments; same server PID across watched reloads retains comments, counts, cursor and overrides; invalid options suspend generation; unavailable variant and disabled model fail without fallback")
 
-  test.stage("full public location reload reactivates the plugin in the same server")
+  test.stage("full public location reload interrupts a held teacher and reactivates the plugin in the same server")
+  const reloadMarker = "The pending hemlock coding hold example gives advices."
+  test.reply(reloadMarker, [correction], true)
+  await test.client.session.prompt({ sessionID: root, text: reloadMarker })
+  const pendingCoding = await test.until(() => test.held(`coding:${root}`), "active coding step before location reload")
+  const pendingAtReload = await test.until(() => test.held(reloadMarker), "held teacher request before location reload")
+  assert.equal((await status(root)).pending, 1)
+  assert.equal(pendingAtReload.closed, false)
   const shutdowns = test.locationShutdowns
   await assertSilent(async () => {
     await test.client.location.reload()
     await test.until(() => test.locationShutdowns > shutdowns, "old location reported shutdown")
+    await test.until(() => pendingAtReload.closed, "location shutdown interrupts held teacher transport")
+    test.release(reloadMarker)
+    assert.equal(pendingAtReload.finished, false, "Old location received a late teacher response")
+    assert.equal(pendingCoding.closed, false, "Teacher shutdown interrupted the coding step")
+    test.release(`coding:${root}`)
+    await test.client.session.wait({ sessionID: root })
+    assert.equal((await test.client.session.get({ sessionID: root })).outcome, "succeeded")
     await test.loaded()
     assert.equal((await test.client.server.info()).pid, serverPID)
-    assert.equal((await status(root)).overridden, true)
-    assert.equal((await status(root)).enabled, true)
+    const restored = await status(root)
+    assert.equal(restored.overridden, true)
+    assert.equal(restored.enabled, true)
+    assert.equal(restored.pending, 0)
+    assert.equal(restored.count, 1)
     assert.deepEqual((await view(root)).comment, first)
     assert.deepEqual(await test.rpc.list({ sessionID: busy }, test.rpcOptions), independentHistory)
     assert.equal((await test.rpc.list({ sessionID: busy, cursor: page.next!, limit: 1 }, test.rpcOptions)).items[0].id, older.comment!.id)
   })
-  test.checks.push("public location.reload emitted location.shutdown; after reactivation in the unchanged PID the same comments, cursor and explicit toggle are available without teacher traffic or corrected events")
+  test.checks.push("location.reload interrupted held teacher work while coding continued; same PID, comments, cursor and toggle after reactivation, no pending work, retry or late correction")
 
   if (args.includes("--tui")) {
     test.stage("installed TUI through PTY before server restart")
@@ -455,6 +514,13 @@ try {
     assert.deepEqual(Object.keys(event.data).sort(), ["commentID", "sessionID", "sessionTitle"])
     assert.equal(event.location.directory, test.workspace)
   }
+  const codingIDs = new Set(test.requests
+    .filter(request => request.kind === "coding")
+    .flatMap(request => [request.sessionID, request.attribution]))
+  const teacherIDs = test.teachers().map(request => request.attribution)
+  assert.equal(new Set(teacherIDs).size, teacherIDs.length, "Teacher requests reused stateless attribution")
+  assert.ok(teacherIDs.every(id => !codingIDs.has(id)), "Teacher request reused a coding session ID or affinity")
+  test.checks.push("each stateless teacher call has fresh attribution, separate from coding sessions and their affinity headers")
   const rows = test.teacherRecords()
   assert.ok(rows.length > 0)
   for (const row of rows) {

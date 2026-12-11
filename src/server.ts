@@ -1,5 +1,5 @@
 import { Model, Plugin, Provider } from "@opencode/plugin/effect"
-import { Brand, Cause, Effect, Stream } from "effect"
+import { Brand, Cause, Effect, Exit, Scope, Stream } from "effect"
 import { z } from "zod"
 import { parseOptions, ConfigError, type Options } from "./config.ts"
 import { PLUGIN_ID, type ModelRef } from "./contracts.ts"
@@ -20,6 +20,7 @@ interface AgentSelection {
 interface CatalogModel extends ModelRef {
   package?: string
   capabilities: { input: readonly string[]; output: readonly string[] }
+  variants: readonly { id: string }[]
 }
 
 export interface Catalog {
@@ -28,29 +29,32 @@ export interface Catalog {
   defaultModel: () => Effect.Effect<CatalogModel | undefined, unknown>
 }
 
+function catalogEntry(models: readonly CatalogModel[], ref: ModelRef) {
+  return models.find((model) => model.providerID === ref.providerID && model.id === ref.id)
+}
+
 const checkModel = Effect.fnUntraced(function* (ref: ModelRef, catalog: Catalog) {
-  if (!(yield* catalog.models()).some((model) => model.providerID === ref.providerID && model.id === ref.id))
+  const model = catalogEntry(yield* catalog.models(), ref)
+  if (!model) return yield* Effect.fail(new ModelUnavailable())
+  // OpenCode treats "default" as no variant overlay, even if the catalog has no variants.
+  if (ref.variant !== undefined && ref.variant !== "default" && !model.variants.some((v) => v.id === ref.variant))
     return yield* Effect.fail(new ModelUnavailable())
 })
 
-export const resolveSourceModel = Effect.fnUntraced(function* (session: SessionSnapshot, catalog: Catalog) {
+export const resolveSourceModel = Effect.fnUntraced(function* (session: SessionSnapshot, catalog: Catalog, previous?: ModelRef) {
+  const available = yield* catalog.models()
   if (session.model) {
-    yield* checkModel(session.model, catalog)
+    if (!catalogEntry(available, session.model)) return yield* Effect.fail(new ModelUnavailable())
     return { ...session.model }
   }
   const agents = yield* catalog.agents()
   const agent = session.agent
     ? agents.find((agent) => agent.id === session.agent)
     : agents.find((agent) => !agent.hidden && agent.mode !== "subagent")
-  let available: readonly CatalogModel[] | undefined
-  if (agent?.model) {
-    available = yield* catalog.models()
-    if (available.some((model) => model.providerID === agent.model?.providerID && model.id === agent.model.id))
-      return { ...agent.model }
-  }
+  if (agent?.model && catalogEntry(available, agent.model)) return { ...agent.model }
+  if (previous && catalogEntry(available, previous)) return { ...previous }
   const selected = yield* catalog.defaultModel()
   if (selected?.package) return { providerID: selected.providerID, id: selected.id }
-  available ??= yield* catalog.models()
   const fallback = available.find((model) => model.package && [model.capabilities.input, model.capabilities.output]
     .every((types) => types.length === 0 || types.some((type) => type.startsWith("text"))))
   if (!fallback) return yield* Effect.fail(new ModelUnavailable())
@@ -96,6 +100,14 @@ const MentionSchema = z.object({ mention: z.object({ start: z.number(), end: z.n
 const AttachmentsSchema = z.custom<unknown[]>((value) => Array.isArray(value) && value.length <= MAX_ATTACHMENTS)
   .pipe(z.array(MentionSchema)).optional()
 const AutomationMarker = z.object({ id: z.string(), run: z.number() })
+// Native templates without a reliable admission-level origin marker.
+const generatedOpenings = [
+  "Daily memory maintenance. Nobody is watching; don't ask questions.\n",
+  "Daily maintenance of your personal workspace. Nobody is watching; don't ask questions.\n",
+  "Create or update `AGENTS.md` for this repository.\n\nThe goal is a compact instruction file that helps future OpenCode sessions",
+  "You are a code reviewer. Your job is to review code changes and provide actionable feedback.\n\n---\n\nInput:",
+  "Manage this project's automations.\n\nRequest:",
+]
 const AdmissionEventSchema = z.object({
   type: z.literal("session.inbox.enqueued"),
   created: z.number().finite(),
@@ -125,7 +137,8 @@ export function admissionFromEvent(raw: unknown, directory: string, workspaceID?
   const metadata = payload.metadata
   if (metadata?.automation && AutomationMarker.safeParse(metadata.automation).success) return
   if (metadata?.source === "goal" && typeof metadata.goalID === "string") return
-  if (payload.text.startsWith("Daily memory maintenance. Nobody is watching; don't ask questions.\n")) return
+  const opening = payload.text.slice(0, 256).replaceAll("\r\n", "\n")
+  if (generatedOpenings.some((prefix) => opening.startsWith(prefix))) return
   return {
     sessionID: event.data.sessionID,
     id: event.data.inboxID,
@@ -165,13 +178,14 @@ export function makeHost(ctx: Plugin.Context): Omit<TeacherHost, "changed" | "co
         directory: session.location.directory,
         ...(session.location.workspaceID === undefined ? {} : { workspaceID: session.location.workspaceID }),
         ...(session.parentID ? { parentID: session.parentID } : {}),
+        ...(session.metadata?.homeMemoryMaintenance === true ? { homeMemoryMaintenance: true } : {}),
         ...(session.title ? { title: session.title } : {}),
         ...(session.agent ? { agent: session.agent } : {}),
         ...(session.model ? { model: { ...session.model } } : {}),
       })),
       Effect.catch((error) => missingSession.safeParse(error).success ? Effect.succeed(null) : Effect.fail(error)),
     ),
-    sourceModel: (session) => resolveSourceModel(session, catalog),
+    sourceModel: (session, previous) => resolveSourceModel(session, catalog, previous),
     checkModel: (ref) => checkModel(ref, catalog),
     instructions: () => Effect.tryPromise({ try: () => readTeacherPrompt(), catch: () => new PromptFileError() }),
     generate: (prompt, model) => ctx.experimental.generate.text({ prompt, model: hostModel(model) })
@@ -218,27 +232,52 @@ export default Plugin.define({
     })
     emitChanged = (sessionID) => rpc.events.emit("changed", { sessionID })
     emitCorrected = (sessionID, commentID, sessionTitle) => rpc.events.emit("corrected", { sessionID, commentID, sessionTitle })
-    yield* ctx.event.subscribe({ types: ["session.inbox.enqueued", "session.deleted", "session.moved"] }).pipe(
+    const workers = yield* Scope.fork(yield* Effect.scope)
+    // The runner prefers the last step over a drifting default. Observe only live model refs, never the transcript.
+    const lastModels = new Map<string, ModelRef>()
+    const local = (location?: { directory: string; workspaceID?: string }) =>
+      location?.directory === ctx.location.directory && location.workspaceID === ctx.location.workspaceID
+    yield* ctx.event.subscribe({ types: [
+      "session.inbox.enqueued", "session.step.started", "session.deleted", "session.moved", "session.revert.committed",
+    ] }).pipe(
       Stream.runForEach((event) => {
-        if (event.type === "session.moved") return teacher.moved(event.data.sessionID)
-        if (event.type === "session.deleted") return teacher.deleted(event.data.sessionID).pipe(
-          Effect.catchCause(() => Effect.void),
-        )
-        const admission = admissionFromEvent(event, ctx.location.directory, ctx.location.workspaceID)
-        return admission ? teacher.admit(admission) : Effect.void
+        const id = event.data.sessionID
+        if (event.type === "session.step.started") {
+          if (local(event.location)) lastModels.set(id, { ...event.data.model })
+          return Effect.void
+        }
+        if (event.type === "session.inbox.enqueued") {
+          const admission = admissionFromEvent(event, ctx.location.directory, ctx.location.workspaceID)
+          return admission ? teacher.admit({ ...admission, previousModel: lastModels.get(id) }) : Effect.void
+        }
+        lastModels.delete(id)
+        if (event.type === "session.moved") return teacher.moved(id)
+        if (event.type === "session.deleted") return teacher.deleted(id).pipe(Effect.catchCause(() => Effect.void))
+        return Effect.void
       }),
       Effect.andThen(teacher.observationLost),
       Effect.catchCause((cause) => Cause.hasInterruptsOnly(cause) ? Effect.void : teacher.observationLost),
-      Effect.forkScoped,
+      Effect.forkIn(workers, { startImmediately: true }),
     )
     yield* Effect.gen(function* () {
       while (true) {
         yield* teacher.maintain.pipe(Effect.catchCause(() => Effect.void))
         yield* Effect.sleep("1 minute")
       }
-    }).pipe(Effect.forkScoped)
-    yield* Effect.addFinalizer(teacher.stop)
-  }).pipe(Effect.catchCause(() => Effect.logWarning("English teacher could not register its server interface."))),
+    }).pipe(Effect.forkIn(workers))
+    yield* Scope.addFinalizer(workers, teacher.stop())
+    // A borrowed location can outlive its routing and RPC. Do not queue shutdown behind a busy session.
+    yield* ctx.event.subscribe({ types: ["location.shutdown"] }).pipe(
+      Stream.filter((event) => local(event.location)),
+      Stream.take(1),
+      Stream.runForEach(() => Scope.close(workers, Exit.void)),
+      Effect.andThen(teacher.observationLost),
+      Effect.catchCause((cause) => Cause.hasInterruptsOnly(cause) ? Effect.void : teacher.observationLost),
+      Effect.forkScoped({ startImmediately: true }),
+    )
+  }).pipe(Effect.catchCause((cause) => Cause.hasInterruptsOnly(cause)
+    ? Effect.interrupt
+    : Effect.die(new Error("English teacher could not register its server interface.")))),
 })
 
 function unavailableMessage(cause: Cause.Cause<unknown>) {
