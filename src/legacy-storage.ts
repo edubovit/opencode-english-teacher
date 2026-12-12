@@ -51,7 +51,10 @@ function recognized(entry: StorageEntry) {
     && Number.isSafeInteger(Number(path[1])) && decodeID(path[2])) return "discard"
 }
 
-export const migrateLegacy = Effect.fnUntraced(function* (storage: Storage, migrateState: (sessionID: string) => Effect.Effect<void>) {
+export const migrateLegacy = Effect.fnUntraced(function* (
+  storage: Storage,
+  migrateState: (sessionID: string) => Effect.Effect<void>,
+) {
   for (const prefix of [sessionPrefix, ownerPrefix]) {
     let after: string | undefined
     do {

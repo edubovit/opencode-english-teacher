@@ -2,86 +2,75 @@
 
 ## Setup
 
-Use Node 24+ and npm. The plugin, client and theme packages target [OpenCode 2.5.1](https://github.com/anomalyco/opencode/releases/tag/v2.5.1). Development uses the [host's runtime versions](https://github.com/anomalyco/opencode/blob/v2.5.1/package.json): Effect 4.1.0, OpenTUI 0.9.13, Solid 1.9.17 and Bun 1.4.4. Keep the lockfile in sync; do not resolve host peers with `--force`.
+Use Node.js 24+ and npm. The plugin, client, and theme target [OpenCode 2.5.1](https://github.com/anomalyco/opencode/releases/tag/v2.5.1). Development matches the [host runtime](https://github.com/anomalyco/opencode/blob/v2.5.1/package.json): Effect 4.1.0, OpenTUI 0.9.13, Solid 1.9.17, and Bun 1.4.4.
 
 ```sh
 npm ci --ignore-scripts
-npm run build
 npm run check
+npm pack --dry-run --ignore-scripts
 ```
 
-The Node engine warning from OpenTUI concerns its Node renderer backend. Renderer tests run on the pinned optional Bun binary instead. OpenCode supplies its own host runtime for plugins; do not bundle a second Effect/OpenTUI instance or use private host imports.
+`check` builds the terminal entry point, typechecks the project, runs Node tests, then runs the Bun renderer suite. Run individual stages with `npm run build`, `npm run typecheck`, `npm test`, and `npm run test:tui`. Build before running the renderer suite separately: it tests both the source and the shipped entry point. For a focused test, use `node --test tests/history.test.ts`.
 
-The build compiles TUI JSX into `dist/tui.js` using the public OpenTUI Solid Bun plugin. All package imports remain external; host runtimes are not bundled. Rebuild after changing UI/shared client code. `npm pack` runs the build through `prepack`; consumer installation requires no lifecycle scripts. Server code remains TypeScript and has no JSX.
+Node runs the checkout's `.ts` files directly. Use explicit extensions, type-only imports, and erasable TypeScript syntax. `scripts/bun.mjs` finds the local platform binary for both JSX compilation and renderer tests. Keep optional and development dependencies installed. On Node 24, OpenTUI's engine warning concerns its Node renderer; these tests use Bun.
 
-## Tests
+The build produces `dist/tui.js` and `dist/tui.d.ts` from `src/tui.tsx`. Keep package imports external so OpenCode supplies the runtime. Rebuild after changing the TUI or its imports. `npm pack` builds through `prepack`; consumer installs need no hooks. The server stays in TypeScript. Test the installed directory in OpenCode: Node's type stripping does not load TypeScript under `node_modules`.
 
-GitHub Actions runs on pushes, pull requests, and manual dispatch. Its Linux and Windows jobs use Node 24, install locked dependencies without lifecycle scripts, and run `npm run check` plus a package dry-run. Actions are pinned to commit SHAs, repository permissions are read-only, and checkout credentials are not retained. No secrets, installed-host tests, or live model requests are used in CI. Host/provider verification remains separate.
+CI runs the three setup commands on Windows and Ubuntu with Node 24. Installed-host and live-provider checks are separate.
+
+## Follow a message
+
+1. `server.ts` loads `src/server.ts`. Activation reads the global instructions, runs storage cleanup, registers the [RPC contract](../../src/rpc.ts), and subscribes to live events. A separate `location.shutdown` subscription stops the plugin even when [an in-flight coding request keeps the old location alive](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/location-services.ts#L188-L218).
+2. `src/admission.ts` projects `session.inbox.enqueued` to a user message with identity, ordering, and routing data. It rejects foreign locations, native automation and goal markers, and known [command templates](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/command.ts). Editor offsets can differ from string indices. A shifted attachment mention must have a unique literal match or the message is skipped. Also check the session for a parent and the [memory maintenance flag](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/home-memory.ts).
+3. `src/service.ts` owns session access, switches, and teardown. `src/session-queue.ts` reserves FIFO order **before** asynchronous work, so enabling cannot authorize an earlier submission. A move or deletion invalidates outstanding claims even if the session returns to the same directory.
+4. `src/jobs.ts` deduplicates admissions, checks eligibility, filters prose, and freezes the model before waiting. Each location allows two concurrent analyses plus 100 queued jobs. The 120-second deadline includes preflight and queue time. The input bound is 64,000 UTF-16 code units. Local exclusions do not trigger terminal refreshes.
+5. `src/host.ts` adapts public OpenCode APIs. Recheck the switch, model and variant, and owner before sending text. Start the request under the session reservation, then release it while waiting. Recheck the switch and owner before publishing. Disable, deletion, movement, observation loss, and teardown revoke outstanding work. Never interrupt the coding assistant.
+6. `src/filter.ts` selects likely authored prose. `src/analysis.ts` combines teaching guidance, a fixed contract, and one JSON-encoded message. Validate the response against `src/contracts.ts` and the selected prose. Empty corrections mean silence. Invalid output is a failure; never retry to repair formatting or log raw text. The response exposes no finish reason or usage.
+7. Publish valid corrections in `src/history.ts` by source order, independent of completion order. Send a best-effort toast event only after insertion. A slow notification must not hold the session lock. Clients refetch state on changes; they never send cached history back to the server.
+
+### Provider and prompt boundaries
+
+Use [`ctx.experimental.generate.text`](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/generate.ts) with an explicit model. `session.generate` would include history and agent context. Do not fetch a transcript to reproduce the [runner's](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/session/runner/model.ts) internal [last-model lookup](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/session/store.ts#L214). For implicit selections, prefer the agent, then the last local `session.step.started` model, then the location fallback. Move, deletion, committed revert, or teardown clears the observed reference. Session-only `experimental.model.resolve` hooks can reroute coding independently.
+
+`src/prompt-file.ts` reads the [server user's prompt](../../README.md#customize-the-feedback) at dispatch, including for queued jobs. `OPENCODE_CONFIG_DIR` and project config do not change this path. First use publishes a complete temporary file with an exclusive hard link; the filesystem must support hard links. Invalid files stop the affected check. Isolate `XDG_CONFIG_HOME` in tests.
+
+### State and terminal behavior
+
+| Lifetime | Owner and invariant |
+| --- | --- |
+| Activation | Workers, observed models, errors, deduplication, and subscriptions stop together. A replacement closes the prior worker scope for the same directory and workspace. Revoke analysis in parallel with deletion cleanup. No backfill or replay. |
+| Running server | `src/server-state.ts` shares history and session reservations across location reloads via a versioned symbol and a weak map keyed by `ctx.app`. The [2.5.1 router](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/server/src/routes.ts) and [plugin host](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/host.ts) share this object. Its identity is not a public guarantee; retest reloads when upgrading. |
+| Durable storage | `src/storage.ts` writes only explicit switches. Preparation records protect the last committed choice if a write is interrupted. `src/legacy-storage.ts` removes recognized old feedback without importing it. Keep unknown data and fail closed on unreadable choices. If a current setting is absent, check for opt-outs written by older registrations even after cleanup. |
+| Terminal view | `tui.ts` loads the compiled UI. `src/ui/client.ts` connects through authenticated RPC. `src/ui/model.ts` coordinates selection, paging, cancellation and refresh. Reconnect clears stale snapshots; deletion invalidates that session. `src/ui/teacher.tsx` owns keyboard input and presentation. |
+
+Every minute each location checks up to 25 durable settings and 25 histories for missed deletions. RPC also checks ownership on access. Cursors identify an anchor within one live history. Reject expired pages and missing directional anchors. A direct view of an expired selection opens the latest comment or empty view. Page Up selects older messages; Page Down selects newer ones.
+
+## Test against OpenCode
+
+Use the native 2.5.1 executable. Set `OPENCODE_BIN` to its absolute path if automatic discovery fails. On Windows use the `.exe`, not the npm shim. The package check also needs npm; `NPM_CLI` can point to `npm-cli.js`.
 
 ```sh
-npm run typecheck
-npm test
-npm run test:tui
 npm run test:host
 npm run test:host -- --tui
 npm run test:host -- --pack --tui
 ```
 
-The host harness uses a private OpenCode server, isolated user/config/data directories, generated authentication, and a loopback synthetic provider. It must not use real credentials or change the shared service. Set `OPENCODE_BIN` to the native executable when automatic discovery is unsuitable. Keep source files stable while installed-host tests are running; file watching can reload the test plugin mid-scenario. To exercise migration, pass `--upgrade-from=/absolute/path/to/built-0.3.0-checkout` after the npm script's `--` separator. Only the harness inspects its temporary fixture database; the plugin uses public APIs.
+The first command exercises the private server; `--tui` adds an actual terminal. `--pack` installs a fresh tarball with normal peer resolution and registers the installed directory. Keep production files stable during each run. The harness verifies a private PID, isolated home and database, generated authentication, and a loopback provider. Only the harness inspects its fixture database. Do not change the shared service, global configuration, or live sessions.
 
-Real-provider checks consume usage and require explicit approval:
+For a release, run both checkout and packaged terminal tests. Verify the one-message request on the wire, cancellation while coding continues, settings, location moves, and terminal input. A same-process reload must keep history and cursors. A new process on the same database must keep only explicit switches, with no pending work or replay.
+
+To test the transition from disk-backed history, build an isolated checkout of plugin 0.3.0 (commit `a16176e`) with its own locked dependencies. Supply its absolute path:
 
 ```sh
-npm run test:live -- --allow-usage
+npm run test:host -- --pack --tui --upgrade-from=/absolute/path/to/built-0.3.0-checkout
 ```
 
-The live script uses only `openai/gpt-6.1-terra` with `low`, fixed synthetic text, and the public stateless-generation API through the authenticated OpenCode CLI. It does not install the plugin, access session history, or change configuration. Passing these checks does not establish compatibility with other providers or deterministic linguistic accuracy.
+The harness seeds records through the old plugin, then checks the new RPC and logical storage. Logical removal does not erase old database pages or backups.
 
-Test package contents with `npm pack --dry-run`. Test a freshly packed install through the actual host rather than importing packaged TypeScript with Node's native type stripping.
-
-## Architecture
-
-- The server observes successful user admissions. It ignores children, synthetic/control input, and foreign locations. Native automations and goal kickoffs have recognizable admission metadata. OpenCode 2.5.1 marks [memory maintenance sessions](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/home-memory.ts) with `homeMemoryMaintenance: true`. Reject those sessions even if a hook rewrites the text. Match known maintenance and [command template](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/command.ts) openings as an additional heuristic.
-- Local filtering removes obvious source/code material. Mention offsets must match the admitted text; a shifted offset is usable only when the label has one unambiguous match. If it cannot be located safely, skip the message. Global user-owned teacher instructions, a fixed response/isolation contract, and one filtered message form a stateless request. Language/authorship decisions that cannot be made locally remain conservative model judgments.
-- Freeze the model and variant at admission. Recheck both against the enabled chat catalog before dispatch, including after a queue wait. The host treats `default` as no variant overlay. The teacher inherits the catalog selection, not a later `experimental.model.resolve` rewrite in the [session runner](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/session/runner/model.ts). Session metadata is used only for routing, eligibility, and model selection; it is never analysis input.
-- Server RAM owns corrections. Plugin KV stores explicit session on/off choices, not feedback. Native session history, metadata, and model state are not modified.
-- Authenticated native RPC connects the server and TUI. Shared schemas validate inputs, outputs, comments, and model results.
-- Corrections are rendered by the UI, not copied as arbitrary model-formatted Markdown. Page Up means older; Page Down means newer.
-
-For an implicit session model, the host prefers an available agent model, then the latest assistant model, then the location fallback. The host's [metadata-only lookup](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/session/store.ts#L214) is internal. The plugin instead snapshots the last local `session.step.started` model reference observed before admission. It clears that reference on move, deletion, committed revert or activation teardown. Without an observed step, only the agent and location defaults are available. Do not load session messages to fill that gap.
-
-The server calls [`ctx.experimental.generate.text`](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/generate.ts) in a scoped Effect and rejects stale results after interruption. Do not substitute `session.generate`, which includes history and agent context.
-
-The stateless response exposes text, not usage or finish-reason metadata. Schema validation catches malformed/truncated JSON; it cannot prove semantic completeness or that a provider stopped for the intended reason.
-
-`src/prompt-file.ts` reads the global `english-teacher.md` under absolute `XDG_CONFIG_HOME/opencode`, or the server user's home `.config/opencode` directory. Initialization publishes a fully written UTF-8 temporary file using an exclusive hard link, so simultaneous plugin instances cannot overwrite existing edits or read a partially initialized default. Initialization requires a filesystem supporting hard links; failures are reported without fallback. Only the designated prompt is read, with a 64 KiB bound; project files and attachments remain excluded. Instructions are read at dispatch, including for queued jobs. Startup attempts initialization, and subsequent analysis retries file access; errors are sanitized. Tests use isolated directories, never the real global file. Live linguistic fixtures deliberately use the built-in default rather than user customizations.
-
-## State and lifecycle invariants
-
-- Each admission has one identity; event repetition must not produce another correction or notification.
-- An explicit session override takes precedence over `enabledByDefault`. New sessions and forks do not inherit teacher state.
-- Disable, deletion, ownership loss, unload, and timeout revoke pending work. A [location can remain alive after shutdown](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/location-services.ts#L188-L218) while the coding assistant finishes a step. Observe matching `location.shutdown` independently of the admission queue. Recheck opt-out, eligibility and ownership under the shared session reservation before dispatch and again before publishing to RAM. Notify only after insertion.
-- Do not replay missed events or restart interrupted jobs. Subscriptions are live-only.
-- Sort by source admission order, never completion order. Do not jump to a newly completed comment while an older one is being read.
-- RPC handlers recheck the session's location after history reads and setting writes. A failed notification does not remove a comment. The TUI discards stale reads and cached pages on reconnect; it never restores history to the server.
-- Error text is sanitized. Do not log prompts, corrections, credentials, or raw provider output.
-
-Operational limits are constants: two simultaneous requests and 100 waiting jobs per location, a 120-second analysis deadline including queue/preflight time, and 64,000 UTF-16 characters of raw input. Each location checks up to 25 session settings and 25 in-memory histories per minute for missed deletions. Deletion also reconciles on access.
-
-Corrections, previews, admission IDs, ordering and counts live in memory. Reopening a client reads the running server's history; starting a new server process starts empty, even with the same database. Cursors belong to one session's live history. Stale page cursors and relative navigation from a missing comment are rejected. A direct view with a missing selection opens the latest comment or the empty view. No jobs, comments or notifications are replayed.
-
-The local loader can reevaluate server modules. Keep the history maps and session reservations behind a versioned symbol and a `WeakMap` keyed by the host's **`ctx.app` object**, not its name or version. Standard 2.5.1 [server routes](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/server/src/routes.ts) supply a host-wide app object to [plugin contexts](https://github.com/anomalyco/opencode/blob/v2.5.1/packages/core/src/plugin/host.ts). Its identity is not a documented lifetime guarantee. Test full location reloads on host upgrades. Keep jobs, subscribers, settings snapshots, and handlers local to their activation.
-
-On upgrade, remove recognized legacy correction data from plugin KV without importing it into RAM. Keep the last committed explicit setting, not a value from an interrupted toggle. Admission decisions and toggles reserve FIFO order for each session. A durable preparation marker protects setting writes; it is never used for comments. Removing KV entries is logical deletion, not secure erasure from database pages or backups.
+**Live checks consume provider usage and need explicit approval.** `npm run test:live -- --allow-usage` sends fixed synthetic cases and built-in guidance through the authenticated CLI to `openai/gpt-6.1-terra` with `low`. It checks language feedback, not plugin loading. Synthetic HTTP tests do not establish provider authentication or linguistic quality.
 
 ## Dependency audit
 
-Run `npm audit` on the checkout and separately on a clean package consumer. OpenCode 2.5.1 supplies `cross-spawn` 7.1.2. The checkout overrides `glob` under `@opencode/util` to 13.0.7 for the [cancellation backport](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4). [npm applies overrides only from the installation root](https://docs.npmjs.com/cli/v12/configuring-npm/package-json#overrides). This override does not apply to a consuming project or the OpenCode executable.
+Run `npm audit` and `npm audit --omit=dev` on the checkout. Also audit a clean tarball installation. The checkout overrides `glob` under `@opencode/util` to 13.0.7 for the [cancellation fix](https://github.com/advisories/GHSA-3g3m-2fjr-6pw4). [npm applies overrides only at the installation root](https://docs.npmjs.com/cli/v12/configuring-npm/package-json#overrides), so a consumer can resolve an older version. Overrides do not patch OpenCode itself.
 
-The locked tree still contains advisories for tar 7 [archive extraction](https://github.com/advisories/GHSA-mhqm-9wj8-w7r4) and [resource usage](https://github.com/advisories/GHSA-7c32-79xj-j3jp), glob [ignore patterns](https://github.com/advisories/GHSA-qxr8-q827-836c) and [path handling](https://github.com/advisories/GHSA-c6wh-w8c3-cv3g), and minimatch [pattern amplification](https://github.com/advisories/GHSA-g3hv-75wg-m249) and [escaping](https://github.com/advisories/GHSA-c859-jr93-m5j4). The fixed majors change APIs used by upstream dependencies; for example, [pacote](https://github.com/npm/pacote/blob/v21.5.1/lib/fetcher.js#L384-L405) needs the stream interface [removed in tar 8](https://github.com/isaacs/node-tar/blob/v8.1.7/CHANGELOG.md#L85-L88). The teacher does not pass message text to a shell, archive extractor, or filesystem glob. That is not a safety claim about the host or its package manager.
-
-## Release gate
-
-Verify source and package loading, isolated provider requests, real-server RPC, cancellation, deletion, multi-session/location ownership, and actual terminal input. Restart an isolated server against the same database: history, counts, cursors, and pending jobs must not survive; explicit settings must. For upgrade tests, seed an old plugin through its production write path and check both the new RPC and the plugin's KV namespace. Renderer tests alone do not prove installed TUI behavior. Synthetic provider success does not prove real authentication, correction quality, or all transport compatibility.
-
-Do not commit, publish, activate globally, or restart the user's shared service as a side effect of testing.
+The OpenCode 2.5.1 dependency tree still has findings for [tar](https://github.com/advisories/GHSA-mhqm-9wj8-w7r4), [glob](https://github.com/advisories/GHSA-qxr8-q827-836c), and [minimatch](https://github.com/advisories/GHSA-g3hv-75wg-m249). Avoid forced major upgrades: for example, [pacote](https://github.com/npm/pacote/blob/v21.5.1/lib/fetcher.js#L384-L405) depends on the [stream interface removed in tar 8](https://github.com/isaacs/node-tar/blob/v8.1.7/CHANGELOG.md#L85-L88). Recheck the tree and installed package when updating the host.

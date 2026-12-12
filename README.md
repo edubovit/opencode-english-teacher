@@ -1,29 +1,27 @@
 # opencode-english-teacher
 
-Quiet English feedback for the OpenCode V2 terminal UI. Checks new user messages in the background and notifies you only when it finds useful corrections.
+Get English feedback while you work in the OpenCode terminal. Send your message as usual. The teacher checks it in the background without editing the message or interrupting the coding assistant. You get a notification only when there's a useful correction.
 
-- Grammar, tenses, word choice, and noticeably unnatural phrasing.
-- Up to five short corrections, in English. No praise, scores, or whole-message rewrites.
-- A single correction is unnumbered; multiple corrections form a numbered list.
-- One isolated message per request. No conversation history, repository instructions, tools, or attachments.
-- Per-session corrections kept in server memory. Only the session's on/off setting survives a server restart.
+Open `/english` or choose **English teacher** from **Ctrl+P**. For example:
 
-Analysis consumes additional model usage, including when no correction is returned. Text is sent to your selected model provider under its usual billing and retention policies.
+> "gives advices" → "gives advice" — "Advice" is uncountable.
 
-## Install from a checkout
+By default the teacher focuses on grammar, tense, word choice, and noticeably unnatural phrasing. It skips cosmetic edits. One correction stands alone; two to five appear as a numbered list.
 
-Use OpenCode 2.5.1. Later V2 versions need their own compatibility check. Building from a checkout needs Node 24 or newer.
+**Model usage:** Each check sends the teaching instructions and text from one message to your selected provider. Even a check with no corrections can incur charges. The provider's usual billing and retention policies apply.
 
-**Upgrading from a version that saved corrections?** This version removes old correction records and previews when it loads, without importing them. It keeps explicit session on/off choices. Update any other registration on the same server that still runs the old plugin; it can still write corrections.
+## Install
 
-In this repository:
+Use OpenCode **2.5.1** and Node.js **24 or newer** with npm. Other OpenCode V2 releases need their own compatibility check.
+
+From the checkout, run:
 
 ```sh
 npm ci --ignore-scripts
 npm run build
 ```
 
-Add the plugin **directory** to your global `opencode.json(c)` for all projects, or a project's `opencode.json(c)` for that project only. Replace the example directory with your checkout path. Do not point to an individual `.ts` file.
+Add the plugin **directory** to `plugins` in your global `opencode.json` or `opencode.jsonc`. To limit it to one project, use that project's configuration instead. Replace the example path with your checkout directory.
 
 ```json
 {
@@ -40,73 +38,52 @@ Add the plugin **directory** to your global `opencode.json(c)` for all projects,
 }
 ```
 
-This example selects GPT-6.1 Terra with low reasoning. The model must be in the location's enabled chat model list and support the requested variant. A stale override fails instead of sending text to a disabled model or falling back. The plugin reuses host authentication; it requires no separate API key.
+This selects GPT-6.1 Terra with low reasoning. Remove `options` to follow the session model and variant. OpenCode supplies authentication and loads both parts of the plugin from this entry. No second registration in `cli.json` is needed. OpenCode watches the configuration; use `/reload` if needed.
 
-OpenCode watches configuration changes. Use `/reload` if necessary. The package includes both server and TUI entrypoints; do not register its TUI a second time in `cli.json`.
+**Updating a checkout?** Run both commands again. If you used a version that saved corrections to disk, startup removes recognized old feedback and previews and keeps your explicit session switches. Update every registration on the server so an older copy can't keep saving corrections. Cleanup does not erase backups or change your original OpenCode messages.
 
-This repository does not publish or install a registry release automatically. To distribute a local package, use `npm pack`; the package exports the same server and TUI entrypoints.
+## Read and manage comments
 
-If installing the tarball as a dependency, check the [dependency advisories](docs/contributing/DEVELOPMENT.md#dependency-audit). npm does not apply this checkout's `glob` override to a consuming project.
+The view opens on the newest message **with corrections** in the current session. Newer messages without comments do not replace it. If another correction arrives while you're reading, the selection stays put. Notifications name the source session without showing the correction or switching sessions.
 
-## Use
+| Key | Comment view | Message list |
+| --- | --- | --- |
+| Page Up / Page Down | Older / newer comment | Older / newer page |
+| ↑ / ↓ | Scroll the comment | Select a message |
+| L / Enter | L opens the list | Enter opens the selection |
+| T | Toggle analysis for this session | Same |
+| R | Refresh without rechecking the text | Refresh the list and status |
+| Escape | Close | Go back |
 
-Send a message normally. When corrections are ready, an in-app notification identifies the session. Open `/english`, or Ctrl+P → **English teacher**.
+Turning analysis off cancels pending checks. Turning it back on checks only new messages. **Comments stay in server memory** until the session is deleted or the OpenCode server restarts. Closing the terminal, reloading the plugin on the same server, or turning analysis off keeps existing comments. The session switch survives a restart. Undo does not rewrite comments; forks start with their own settings and empty history.
 
-The view opens on the latest **commented** message, even if a newer message has no corrections.
+## Choose a model
 
-| Key | Action |
-| --- | --- |
-| Page Up | Older commented message |
-| Page Down | Newer commented message |
-| Up / Down | Scroll the current comment |
-| L | Open the commented-message list |
-| T | Turn analysis on/off for this session |
-| R | Refresh comments and status; does not rerun analysis |
-| Escape | Close, or return from the message list |
-
-In the list, Up/Down select a message and Enter opens it. Only commented messages appear, newest first. Opening menus never submits a prompt or changes the conversation.
-
-Restarting the **OpenCode server** clears all teacher comments. Closing `/english`, restarting the terminal client, or turning analysis off does not clear comments on the running server. Disabling cancels pending analyses; re-enabling checks only new messages. Your session's on/off choice survives a server restart.
-
-## Configuration
-
-All options are optional. Omitting `options` enables analysis by default and inherits the session's model and reasoning variant.
+All options are optional.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
-| `enabledByDefault` | `true` | Analysis state for sessions without an explicit on/off override |
-| `model` | Session model | Model in `provider/model` format |
-| `variant` | See below | Host-defined reasoning variant |
+| `enabledByDefault` | `true` | Set to `false` to opt in with T in each session. Explicit switches take precedence. |
+| `model` | Session model | Use an enabled chat model in `provider/model` format. |
+| `variant` | Session variant when inheriting the model; otherwise the chosen model's default | Override the reasoning variant, even when inheriting the model. |
 
-Model selection:
+When the session has no explicit model, the teacher tries the agent's available model, the most recent model it observed running in this session, then the location default. It never searches the transcript. A reload, move, undo, simultaneous model change, or plugin that reroutes the coding assistant can make the choices differ.
 
-- No overrides: session model and variant.
-- Model only: configured model with its default variant.
-- Variant only: session model with the configured variant.
-- Both: configured model and variant.
+Invalid options suspend analysis. If a model, variant, or credential is unavailable, the teacher reports the problem in `/english` instead of switching providers. Providers that need session-specific hooks may not work with OpenCode's experimental stateless generation API.
 
-If the session has no explicit model, the teacher uses the agent's available model, then the last model it observed running in that session, then the location default. It never searches the transcript for an earlier model. After a reload, move, or committed revert, the default can therefore differ from the coding assistant's choice. Set `model` to always use a specific provider and model.
+## Customize the feedback
 
-Set `"enabledByDefault": false` to require enabling analysis in each session. Explicit session choices survive changes to this default. Unknown or invalid options suspend analysis and display an error; they do not silently fall back.
+Edit `~/.config/opencode/english-teacher.md` **on the server**. If the server has an absolute `XDG_CONFIG_HOME`, the path is `$XDG_CONFIG_HOME/opencode/english-teacher.md`. One file serves all projects and sessions for that server user.
 
-## Customize the teacher
+For example, add: *Focus on articles and prepositions. Explain each correction in one short sentence.*
 
-The server plugin creates `~/.config/opencode/english-teacher.md` with its default teaching instructions when the file is missing. If `XDG_CONFIG_HOME` is an absolute path, it uses `$XDG_CONFIG_HOME/opencode/english-teacher.md` instead. This is one global file shared across projects and sessions, on the machine running the OpenCode server—not necessarily the terminal client.
+The teacher creates the file if missing and reads it before each request. No reload is needed. Existing files are never overwritten, even if blank. Delete it to restore the defaults on the next load or check. Use nonblank UTF-8 text up to 64 KiB. Keep secrets out of the file: its contents go to the model. Custom guidance cannot add tools, conversation history, or change the five-correction limit.
 
-Edit the file to change the teacher's focus, strictness, wording, or explanation style. It is read before each analysis request; no restart is required. In-flight requests keep the instructions already sent, and earlier comments are not reanalyzed. Existing files are never overwritten, including empty files. Delete the file to restore defaults on the next load or analysis.
+## What gets checked
 
-Use nonblank UTF-8 text, at most 64 KiB. Invalid/unreadable files produce an analysis error in `/english`, not a silent fallback. The plugin still enforces isolated English input, its JSON response contract, at most five corrections, length limits, and UI numbering. Changing the file cannot enable tools or add conversation history. Do not put secrets in it: its contents are sent to the selected model provider. Project configuration and `OPENCODE_CONFIG_DIR` do not select a different teacher file.
+- Only new user messages observed while enabled. No backfill or replay of interrupted checks.
+- No child sessions, memory maintenance sessions, recognized automations, goal kickoffs, or recognized command templates such as `/review` and `/init`. Other generated messages in root sessions may look like human input.
+- The teacher excludes attachments, conversation history, repository instructions, and tools. It filters obvious code, logs, quotes, and pasted material and asks the model to check only English prose. Unmarked pasted text and mixed languages can be hard to identify.
+- Each location allows two concurrent checks and 100 waiting. The two-minute deadline includes time in the queue. Messages over 64,000 UTF-16 code units are skipped rather than truncated. Open `/english` to see limits or failures; a failed check isn't a clean result.
 
-## Boundaries
-
-- Only new messages observed while the plugin is active and enabled are checked. No history backfill or replay of interrupted jobs.
-- Child sessions and OpenCode's memory maintenance sessions are excluded. The teacher also skips recognized automations, goal kickoffs, and built-in command templates such as `/review` and `/init`. Other generated prompts in root sessions may be indistinguishable from human input.
-- Other languages and obvious copied text, code, logs, and quotations are not correction targets. Unmarked pasted prose cannot reliably be distinguished from original writing.
-- Comments describe the submitted text. Native undo does not rewrite teaching history. Forks start with their own settings and no copied teacher history.
-- Analysis failures appear in `/english`, not as corrections. A failed request does not mean the English is correct.
-- Each location runs at most two analyses at once, with 100 waiting jobs and a two-minute analysis deadline including queue time. Messages over 64,000 UTF-16 characters are skipped with a visible status rather than silently truncated.
-- Stateless generation is an experimental OpenCode API. Providers requiring session-specific request hooks may be incompatible. Unsupported models, variants, or authentication paths fail without model fallback or conversation-context leakage.
-- The teacher samples the session's model choice when it observes the message. A simultaneous model change, or a plugin that rewrites only the coding assistant's model, can make the two requests use different models.
-- The plugin does not write new corrections or source previews to disk. This does not delete the original messages from OpenCode, erase old backups, or change the provider's retention policy.
-
-See [development and testing](docs/contributing/DEVELOPMENT.md) for test commands and implementation boundaries.
+See [development and testing](docs/contributing/DEVELOPMENT.md) for package builds, the [dependency audit](docs/contributing/DEVELOPMENT.md#dependency-audit), and release checks.

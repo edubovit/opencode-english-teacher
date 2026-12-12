@@ -51,7 +51,7 @@ async function setup(t: { after(fn: () => void | Promise<void>): void }, width =
     keymap: { mode: { current: () => mode, push: (next: string) => { mode = next; return () => { released++; mode = "base" } } } },
   } as TeacherUI
   const screen = await testRender(() => <Teacher api={api} model={options.noSession ? undefined : model} title="Fixture session" close={() => { closed++ }} />, { width, height })
-  t.after(async () => { model.dispose(); await screen.dispose() })
+  t.after(() => screen.dispose())
   const frame = () => screen.captureCharFrame()
   const settle = async () => { await new Promise(resolve => setTimeout(resolve, 25)); await screen.renderOnce(); await screen.renderOnce() }
   const until = async (predicate: () => boolean) => {
@@ -165,6 +165,30 @@ test("refreshing a history page keeps the same selected row in view after an ins
   const list = view.screen.renderer.root.findDescendantById("english-list") as ScrollBoxRenderable
   const row = view.screen.renderer.root.findDescendantById(`english-row-${id}`) as BoxRenderable
   assert.ok(row.y >= list.viewport.y && row.y + row.height <= list.viewport.y + list.viewport.height, view.frame())
+})
+
+test("Enter opens the visible row even while r refreshes both panes", async t => {
+  const view = await setup(t)
+  await view.key("l")
+  await view.key(KeyCodes.ARROW_DOWN)
+  const read = view.remote.view
+  const commentRead = deferred<View>()
+  const listRead = deferred<CommentList>()
+  const signals: AbortSignal[] = []
+  view.remote.view = (_, signal) => { signals.push(signal); return commentRead.promise }
+  view.remote.list = (_, signal) => { signals.push(signal); return listRead.promise }
+  await view.key("r")
+  assert.equal(signals.length, 2)
+  assert.match(view.frame(), /› Source older-0/)
+  view.remote.view = read
+  await view.key(KeyCodes.RETURN)
+  assert.ok(signals.every(signal => signal.aborted))
+  commentRead.reject(new Error("late view failure"))
+  listRead.reject(new Error("late list failure"))
+  await view.settle()
+  assert.equal(view.model.state.mode, "comment")
+  assert.match(view.frame(), /original older-0/)
+  assert.doesNotMatch(view.frame(), /Could not load/)
 })
 
 test("a short narrow terminal still has room to scroll corrections alongside an error", async t => {

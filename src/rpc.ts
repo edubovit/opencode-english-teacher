@@ -1,8 +1,8 @@
 import { Rpc } from "@opencode/plugin/rpc"
 import { z } from "zod"
-import { ListSchema, RPC_ID, StatusSchema, ViewSchema } from "./contracts.ts"
+import { ListSchema, RequestID, RPC_ID, StatusSchema, ViewSchema } from "./contracts.ts"
 
-const sessionID = z.string().min(1).max(200)
+const sessionID = RequestID
 const errors = { unavailable: z.null() }
 
 export const EnglishTeacher = Rpc.define({
@@ -16,7 +16,7 @@ export const EnglishTeacher = Rpc.define({
     view: {
       input: z.object({
         sessionID,
-        id: z.string().min(1).max(200).optional(),
+        id: RequestID.optional(),
         direction: z.enum(["older", "newer"]).optional(),
       }).strict(),
       output: ViewSchema,

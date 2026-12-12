@@ -12,21 +12,35 @@ export default Plugin.define({
   setup(api) {
     const views = new Map<TeacherModel, string>()
     const [opening, setOpening] = createSignal(1)
-    let disposed = false
+
+    function renderTeacher(sessionID?: string) {
+      const model = sessionID ? new TeacherModel(teacherRemote(api, sessionID)) : undefined
+      if (model && sessionID) {
+        views.set(model, sessionID)
+        onCleanup(() => views.delete(model))
+      }
+
+      function close() {
+        if (!opening()) return
+        if (sessionID && !model?.state.deleted) api.ui.router.navigate({ type: "session", sessionID })
+        else api.ui.router.navigate({ type: "home" })
+      }
+
+      return <Teacher
+        api={api}
+        model={model}
+        title={sessionID ? api.data.session.get(sessionID)?.title || sessionID : ""}
+        close={close}
+      />
+    }
+
     const routeOff = api.ui.router.register({
       name: PAGE,
-      render: ({ data }) => <Show keyed when={opening()}>{(_generation) => {
-        const sessionID = typeof data?.sessionID === "string" ? data.sessionID : undefined
-        const model = sessionID ? new TeacherModel(teacherRemote(api, sessionID)) : undefined
-        if (model && sessionID) {
-          views.set(model, sessionID)
-          onCleanup(() => { views.delete(model); model.dispose() })
-        }
-        return <Teacher api={api} model={model} title={sessionID ? api.data.session.get(sessionID)?.title || sessionID : ""} close={() => {
-          if (!disposed) api.ui.router.navigate(sessionID && !model?.state.deleted ? { type: "session", sessionID } : { type: "home" })
-        }} />
-      }}</Show>,
+      render: ({ data }) => <Show keyed when={opening()}>
+        {(_generation) => renderTeacher(typeof data?.sessionID === "string" ? data.sessionID : undefined)}
+      </Show>,
     })
+
     api.keymap.layer(() => ({
       mode: "global",
       commands: [{
@@ -36,7 +50,7 @@ export default Plugin.define({
         palette: true,
         slash: { name: "english" },
         run(_input, key) {
-          if (disposed) return
+          if (!opening()) return
           // The global layer also receives user-configured bindings in native dialogs.
           if (key) {
             const mode = api.keymap.mode.current()
@@ -48,21 +62,30 @@ export default Plugin.define({
             setOpening(value => value + 1)
             return
           }
-          const sessionID = route.type === "session" ? route.sessionID : undefined
-          api.ui.router.navigate({ type: "plugin", name: PAGE, data: { ...(sessionID ? { sessionID } : {}) } })
+          const data = route.type === "session" && route.sessionID ? { sessionID: route.sessionID } : {}
+          api.ui.router.navigate({ type: "plugin", name: PAGE, data })
         },
       }],
     }))
+
+    function forViews(sessionID: string | undefined, run: (model: TeacherModel) => void) {
+      for (const [model, id] of views) {
+        if (sessionID === undefined || id === sessionID) run(model)
+      }
+    }
+    function reconnect(sessionID?: string) {
+      forViews(sessionID, model => model.reconnect())
+    }
+
     const stopWatching = watchTeacher(api, {
-      changed(sessionID) { for (const [model, id] of views) if (id === sessionID) model.changed() },
-      deleted(sessionID) { for (const [model, id] of views) if (id === sessionID) model.deleted() },
-      moved(sessionID) { for (const [model, id] of views) if (id === sessionID) void model.reconnect() },
-      reconnected() { for (const model of views.keys()) void model.reconnect() },
+      changed: id => forViews(id, model => model.changed()),
+      deleted: id => forViews(id, model => model.deleted()),
+      moved: reconnect,
+      reconnected: reconnect,
     })
     return () => {
-      disposed = true
-      stopWatching()
       setOpening(0)
+      stopWatching()
       routeOff()
     }
   },

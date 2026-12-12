@@ -5,11 +5,13 @@ import { join } from "node:path"
 import test from "node:test"
 import type { Plugin } from "@opencode/plugin/effect"
 import type { RpcHandlers } from "@opencode/plugin/effect/rpc"
-import { Deferred, Effect, Exit, PubSub, Stream } from "effect"
+import { Deferred, Effect, Exit, Fiber, PubSub, Stream } from "effect"
 import type { ModelRef } from "../src/contracts.ts"
 import { EnglishTeacher } from "../src/rpc.ts"
+import { createTeacher, type Teacher } from "../src/service.ts"
+import { createStore } from "../src/storage.ts"
 import server from "../server.ts"
-import { clean, corrected, memoryStorage, model } from "./server-fixtures.ts"
+import { admission, clean, corrected, eventually, fakeHost, memoryStorage, model } from "./server-fixtures.ts"
 
 test.before(async () => {
   const base = join(tmpdir(), "opencode")
@@ -166,6 +168,129 @@ test("failed RPC registration fails activation without exposing the underlying e
     assert.doesNotMatch(String(error), /PRIVATE_RPC_ERROR/)
     return true
   })
+})
+
+for (const duringShutdown of [false, true]) {
+  const timing = duringShutdown ? "while deletion blocks shutdown" : "before shutdown"
+  test(`a replacement ${timing} retires the previous observer and its pending request`, () => checkReplacement(duringShutdown))
+}
+
+async function checkReplacement(duringShutdown: boolean) {
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const { location, event, admit, publish } = yield* hostEvents()
+    const app = {}
+    const { storage } = memoryStorage()
+    const deleting = yield* Deferred.make<void>()
+    const release = yield* Deferred.make<void>()
+    const calls: string[] = []
+    const first = yield* Deferred.make<void>()
+    const second = yield* Deferred.make<void>()
+    let interrupted = false
+    const activate = (name: string) => server.effect({
+      app, location, event,
+      storage: { ...storage, get: (key: string) => key.includes("unrelated")
+        ? Deferred.succeed(deleting, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.andThen(storage.get(key)))
+        : storage.get(key) },
+      session: { get: () => Effect.succeed({ id: "one", location, model }) },
+      model: { list: () => Effect.succeed({ data: [{ ...model, variants: [{ id: "low" }] }] }) },
+      rpc: { register: () => Effect.succeed({ events: { emit: () => Effect.void } }) },
+      experimental: { generate: { text: () => Effect.gen(function* () {
+        calls.push(name)
+        if (name === "old") {
+          yield* Deferred.succeed(first, undefined)
+          return yield* Effect.never.pipe(Effect.onInterrupt(() => Effect.sync(() => { interrupted = true })))
+        }
+        yield* Deferred.succeed(second, undefined)
+        return { text: clean }
+      }) } },
+    } as unknown as Plugin.Context)
+    yield* activate("old")
+    yield* admit(1)
+    yield* Deferred.await(first)
+    yield* Effect.gen(function* () {
+      if (duringShutdown) {
+        yield* publish("session.deleted", { sessionID: "unrelated" })
+        yield* Deferred.await(deleting)
+        yield* publish("location.shutdown", {})
+      }
+      yield* activate("new")
+      assert.ok(interrupted)
+      yield* admit(2)
+      yield* Deferred.await(second)
+      assert.deepEqual(calls, ["old", "new"])
+    }).pipe(Effect.ensuring(Deferred.succeed(release, undefined)))
+  })).pipe(Effect.timeout(5_000)))
+}
+
+test("shutdown between reserving a session and starting a worker cannot strand the next activation", async () => {
+  for (const action of ["admit", "toggle"]) {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const { host } = fakeHost()
+      const store = createStore(memoryStorage().storage)
+      let teacher: Teacher
+      let shutdown: Fiber.Fiber<void> | undefined
+      teacher = yield* createTeacher(host, {
+        ...store,
+        reserveSession(id) {
+          const reservation = store.reserveSession(id)
+          shutdown = Effect.runFork(teacher.stop())
+          return reservation
+        },
+      }, { enabledByDefault: true })
+      if (action === "admit") yield* teacher.admit(admission())
+      else assert.ok(Exit.isFailure(yield* Effect.exit(teacher.setEnabled("one", false))))
+      assert.ok(shutdown)
+      yield* Fiber.join(shutdown)
+      const replacement = yield* createTeacher(host, store, { enabledByDefault: true })
+      assert.equal((yield* replacement.status("one")).enabled, true)
+    })).pipe(Effect.timeout(5_000)))
+  }
+})
+
+test("an oversized message or slow deletion cannot postpone another session's opt-in decision", async () => {
+  for (const reason of ["oversize", "deletion"]) {
+    await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+      const { location, event, publish } = yield* hostEvents()
+      const { storage } = memoryStorage()
+      const blocked = yield* Deferred.make<void>()
+      const release = yield* Deferred.make<void>()
+      const wait = Deferred.succeed(blocked, undefined).pipe(Effect.andThen(Deferred.await(release)))
+      let rpc: RpcHandlers<typeof EnglishTeacher> | undefined
+      let checked = false
+      const calls: string[] = []
+      const ctx = {
+        app: {}, location, event, options: { enabledByDefault: false },
+        storage: { ...storage, get: (key: string) => key.includes("slow")
+          ? wait.pipe(Effect.andThen(storage.get(key))) : storage.get(key) },
+        session: { get: ({ sessionID }: { sessionID: string }) => Effect.sync(() => {
+          if (sessionID === "one") checked = true
+          return { id: sessionID, location, model }
+        }) },
+        model: { list: () => Effect.succeed({ data: [{ ...model, variants: [{ id: "low" }] }] }) },
+        rpc: { register: (_: unknown, handlers: RpcHandlers<typeof EnglishTeacher>) => Effect.sync(() => {
+          rpc = handlers
+          return { events: { emit: () => Effect.void } }
+        }) },
+        experimental: { generate: { text: ({ prompt }: { prompt: string }) => Effect.sync(() => {
+          calls.push(prompt)
+          return { text: clean }
+        }) } },
+      }
+      yield* server.effect(ctx as unknown as Plugin.Context)
+      const prompt = (sessionID: string, text: string) => publish("session.inbox.enqueued", {
+        sessionID, inboxID: `message-${sessionID}`, item: { type: "user", payload: { text } },
+      })
+      if (reason === "oversize") yield* prompt("slow", "x".repeat(64_001))
+      else yield* publish("session.deleted", { sessionID: "slow" })
+      yield* Deferred.await(blocked)
+      yield* prompt("one", "Do not send this message.")
+      const observed = yield* Effect.exit(eventually(() => checked))
+      yield* rpc!.setEnabled({ sessionID: "one", enabled: true }, { error() { throw new Error("RPC failed") } })
+      yield* Deferred.succeed(release, undefined)
+      assert.ok(Exit.isSuccess(observed), `${reason} blocked another session`)
+      assert.deepEqual(calls, [])
+    })).pipe(Effect.timeout(5_000)))
+  }
 })
 
 test("a failed legacy cleanup leaves a readable error and never enables analysis by default", async () => {

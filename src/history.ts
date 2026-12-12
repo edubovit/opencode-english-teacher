@@ -25,7 +25,11 @@ function position(rows: Entry[], entry: Entry) {
 }
 
 export class History {
-  constructor(private readonly sessions = new Map<string, SessionHistory>()) {}
+  private readonly sessions: Map<string, SessionHistory>
+
+  constructor(sessions = new Map<string, SessionHistory>()) {
+    this.sessions = sessions
+  }
 
   sessionIDs() {
     return this.sessions.keys()
@@ -51,7 +55,9 @@ export class History {
       session = { cursorPrefix: `${randomUUID()}/`, rows: [], byID: new Map() }
       this.sessions.set(comment.sessionID, session)
     }
-    session.rows.splice(position(session.rows, entry), 0, entry)
+    const last = session.rows.at(-1)
+    if (!last || order > last.order) session.rows.push(entry)
+    else session.rows.splice(position(session.rows, entry), 0, entry)
     session.byID.set(comment.id, entry)
     return true
   }

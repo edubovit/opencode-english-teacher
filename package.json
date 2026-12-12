@@ -12,13 +12,13 @@
   },
   "files": ["server.ts", "tui.ts", "src", "dist", "docs", "README.md", "LICENSE"],
   "scripts": {
-    "build": "node scripts/build.mjs",
+    "build": "node scripts/bun.mjs build",
     "prepack": "npm run build",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test tests/*.test.ts",
-    "test:tui": "node scripts/test-tui.mjs",
-    "test:host": "npm run build && tsx scripts/host-smoke.ts",
-    "test:live": "tsx scripts/live-smoke.ts",
+    "test": "node --test tests/*.test.ts",
+    "test:tui": "node scripts/bun.mjs test",
+    "test:host": "npm run build && node scripts/host-smoke.ts",
+    "test:live": "node scripts/live-smoke.ts",
     "check": "npm run build && npm run typecheck && npm test && npm run test:tui"
   },
   "engines": { "node": ">=24", "opencode": ">=2.5.1 <3" },
@@ -48,7 +48,6 @@
     "bun": "1.4.4",
     "effect": "4.1.0",
     "solid-js": "1.9.17",
-    "tsx": "4.23.15",
     "typescript": "7.0.2"
   }
 }

@@ -105,6 +105,58 @@ test("reopening a hidden list picks up changes discovered by live and manual ref
   model.dispose()
 })
 
+for (const operation of ["refresh", "toggle"] as const) {
+  test(`a late list reply cannot hide an increase reported by ${operation}`, async () => {
+    const { data, remote } = fixture()
+    const model = new TeacherModel(remote)
+    await model.refresh()
+    await model.openList()
+    const previous = model.state.page!
+    const list = remote.list
+    const late = deferred<CommentList>()
+    remote.list = () => late.promise
+    const pending = model.refreshList()
+    data.items.unshift(comment("arrival"))
+    await model[operation]()
+    late.resolve(previous)
+    await pending
+    assert.equal(model.state.listStale, true)
+    assert.equal(model.state.page?.items[model.state.selected].id, "newest")
+
+    remote.list = list
+    model.back()
+    await model.openList()
+    assert.equal(model.state.page?.total, 3)
+    assert.equal(model.state.page?.items[model.state.selected].id, "newest")
+    assert.equal(model.state.listStale, false)
+    model.dispose()
+  })
+}
+
+test("a list that overtakes a comment read updates its position without changing the selection", async () => {
+  const { data, remote } = fixture()
+  const model = new TeacherModel(remote)
+  await model.refresh()
+  const previous = model.state.view!
+  const read = remote.view
+  const late = deferred<View>()
+  remote.view = () => late.promise
+  const pending = model.refresh()
+  data.items.unshift(comment("arrival"))
+  await model.openList()
+  remote.view = read
+  late.resolve(previous)
+  await pending
+  model.back()
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(model.state.view?.comment?.id, "newest")
+  assert.equal(model.state.view?.position, 2)
+  assert.equal(model.state.view?.total, 3)
+  await model.navigate("newer")
+  assert.equal(model.state.view?.comment?.id, "arrival")
+  model.dispose()
+})
+
 test("an in-flight status refresh does not swallow explicit comment navigation", async () => {
   const { remote } = fixture()
   const model = new TeacherModel(remote)
@@ -159,18 +211,53 @@ test("back/dispose cancels pending reads and prevents late state publication", a
   assert.notEqual(model.state.view?.comment?.id, "disposed")
 })
 
-test("a change during a history request keeps the returned snapshot marked stale", async () => {
-  const { remote } = fixture()
+test("a status-only change during a history request keeps the returned snapshot marked stale", async () => {
+  const { data, remote } = fixture([])
   const model = new TeacherModel(remote)
   const pending = deferred<CommentList>()
   remote.list = () => pending.promise
   const opening = model.openList()
+  data.pending = 1
   model.changed()
   pending.resolve({ items: [], total: 0, next: null })
   await opening
   assert.equal(model.state.listStale, true)
   await model.refreshList()
   assert.equal(model.state.listStale, false)
+  model.dispose()
+})
+
+test("a list refresh follows the row selected while it was loading", async () => {
+  const { data, remote } = fixture()
+  const model = new TeacherModel(remote)
+  await model.openList()
+  const reply = deferred<CommentList>()
+  remote.list = () => reply.promise
+  const pending = model.refreshList()
+  await model.select(1)
+  assert.equal(model.state.selected, 1)
+  reply.resolve({ items: [comment("arrival"), ...data.items], total: 3, next: null })
+  await pending
+  assert.equal(model.state.page?.items[model.state.selected].id, "older")
+  model.dispose()
+})
+
+test("a requested page takes priority over an outstanding list refresh", async () => {
+  const { remote } = fixture(Array.from({ length: 25 }, (_, i) => comment(`item-${i}`)))
+  const model = new TeacherModel(remote)
+  await model.openList()
+  const list = remote.list
+  const reply = deferred<CommentList>()
+  let signal!: AbortSignal
+  remote.list = (_, request) => { signal = request; return reply.promise }
+  const pending = model.refreshList()
+  remote.list = list
+  await model.page("older")
+  assert.equal(signal.aborted, true)
+  reply.reject(new Error("superseded"))
+  await pending
+  assert.equal(model.state.pageIndex, 1)
+  assert.equal(model.state.page?.items[0].id, "item-20")
   model.dispose()
 })
 
@@ -368,6 +455,43 @@ test("each RPC resolves current session location and aborted lookups cannot disp
   scope.abort()
   await assert.rejects(remote.view({}, scope.signal))
   assert.equal(calls.length, 3)
+})
+
+test("after a client replacement the session lookup and RPC use the same current connection", async () => {
+  const calls: string[] = []
+  function client(name: string) {
+    return {
+      session: { get: async () => ({ location: { directory: name } }) },
+      rpc: () => ({ view: async (_input: unknown, { location }: { location: { directory: string } }) => {
+        calls.push(`${name}:${location.directory}`)
+      } }),
+    }
+  }
+  const api = { client: client("old") }
+  const remote = teacherRemote(api as unknown as Context, "s")
+  const { signal } = new AbortController()
+  await remote.view({}, signal)
+  api.client = client("new")
+  await remote.view({}, signal)
+  assert.deepEqual(calls, ["old:old", "new:new"])
+})
+
+test("cancelling as the session lookup resolves prevents a setting write", async () => {
+  const lookup = deferred<{ location: { directory: string } }>()
+  let writes = 0
+  const client = {
+    session: { get: () => lookup.promise },
+    rpc: () => ({ setEnabled: async () => { writes++ } }),
+  }
+  const scope = new AbortController()
+  const remote = teacherRemote({ client } as unknown as Context, "s")
+  const pending = remote.setEnabled(false, scope.signal)
+  lookup.resolve({ location: { directory: "project" } })
+  // Let the lookup finish, then cancel before the waiting RPC resumes.
+  await Promise.resolve()
+  scope.abort()
+  await assert.rejects(pending)
+  assert.equal(writes, 0)
 })
 
 test("live cross-session toasts deduplicate, validate ownership, do not navigate or replay", async () => {

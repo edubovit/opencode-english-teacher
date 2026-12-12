@@ -1,9 +1,22 @@
 import assert from "node:assert/strict"
-import { Deferred, Effect, type Schema } from "effect"
-import type { ModelRef } from "../src/contracts.ts"
-import type { Admission, SessionSnapshot, Teacher, TeacherHost } from "../src/service.ts"
-import type { Storage } from "../src/storage.ts"
+import test from "node:test"
+import { Deferred, Effect, type Schema, type Scope } from "effect"
+import type { Admission, SessionSnapshot } from "../src/admission.ts"
 import { DEFAULT_TEACHER_PROMPT } from "../src/analysis.ts"
+import type { ModelRef } from "../src/contracts.ts"
+import { History } from "../src/history.ts"
+import type { TeacherHost } from "../src/host.ts"
+import type { JobLimits } from "../src/jobs.ts"
+import { createTeacher, type Teacher } from "../src/service.ts"
+import { createStore, type Storage, type Store } from "../src/storage.ts"
+
+export function writeSetting(store: Store, id: string, enabled: boolean) {
+  return store.serialized(id, Effect.gen(function* () {
+    const prepared = yield* store.prepareEnabled(id, enabled, () => true)
+    assert.ok(prepared)
+    yield* store.commit(prepared)
+  }))
+}
 
 export function memoryStorage() {
   const data = new Map<string, Schema.Json>()
@@ -91,3 +104,40 @@ export const settled = Effect.fnUntraced(function* (teacher: Teacher, sessionID 
   }
   assert.fail("Expected teacher jobs to settle")
 })
+
+export function serverFixture() {
+  const fake = fakeHost()
+  const memory = memoryStorage()
+  const store = createStore(memory.storage)
+  const history = new History()
+
+  function start({ enabledByDefault = true, ...limits }: JobLimits & { enabledByDefault?: boolean } = {}) {
+    return createTeacher(fake.host, store, { enabledByDefault }, { ...limits, history })
+  }
+
+  // For serial submissions, capture the new call without coupling its index to the message ID.
+  const request = Effect.fnUntraced(function* (teacher: Teacher, order: number) {
+    const index = fake.calls.length
+    yield* teacher.admit(admission(order))
+    yield* eventually(() => fake.calls.length === index + 1)
+    return fake.calls[index]
+  })
+
+  const analyze = Effect.fnUntraced(function* (teacher: Teacher, order: number, output: string) {
+    const call = yield* request(teacher, order)
+    yield* Deferred.succeed(call.result, output)
+    yield* settled(teacher)
+  })
+
+  return { ...fake, ...memory, store, history, start, request, analyze }
+}
+
+export function serverTest(
+  name: string,
+  run: (fixture: ReturnType<typeof serverFixture>) => Effect.fn.Return<void, unknown, Scope.Scope>,
+) {
+  test(name, { timeout: 5_000 }, () => {
+    const program = Effect.gen(() => run(serverFixture()))
+    return Effect.runPromise(Effect.scoped(program))
+  })
+}

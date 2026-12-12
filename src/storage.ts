@@ -1,7 +1,8 @@
 import type { Plugin } from "@opencode/plugin/effect"
-import { Deferred, Effect } from "effect"
+import { Effect } from "effect"
 import { z } from "zod"
 import { legacySetting, legacyStateKey, migrateLegacy } from "./legacy-storage.ts"
+import { sessionQueue, type SessionQueues } from "./session-queue.ts"
 
 export type Storage = Plugin.Context["storage"]
 
@@ -12,14 +13,12 @@ const Setting = z.strictObject({
   enabled: z.boolean(),
   setting: z.strictObject({ previous: z.boolean().optional() }).optional(),
 })
-export type SessionState = { sessionID: string; enabled?: boolean; setting?: { previous?: boolean } }
+type SessionState = { sessionID: string; enabled?: boolean }
+type SettingRecord = z.infer<typeof Setting>
 
 export class StoreError extends Error {
   constructor() { super("English teacher storage is unavailable or contains unsupported data.") }
 }
-
-interface Ticket { ready: Deferred.Deferred<void>; released: boolean }
-export type SessionQueues = Map<string, Ticket[]>
 
 function settingAt(key: string, value: unknown) {
   const parsed = Setting.safeParse(value)
@@ -30,31 +29,14 @@ function checked<A>(action: Effect.Effect<A, unknown>): Effect.Effect<A, StoreEr
   return action.pipe(Effect.catchCause(() => Effect.fail(new StoreError())))
 }
 
-export function createStore(storage: Storage, queues: SessionQueues = new Map()) {
-  function reserveSession(sessionID: string) {
-    const queue = queues.get(sessionID) ?? []
-    const ticket: Ticket = { ready: Deferred.makeUnsafe<void>(), released: false }
-    queues.set(sessionID, queue)
-    queue.push(ticket)
-    if (queue.length === 1) Deferred.doneUnsafe(ticket.ready, Effect.void)
-    const release = () => {
-      if (ticket.released) return
-      ticket.released = true
-      while (queue[0]?.released) queue.shift()
-      if (queue.length) Deferred.doneUnsafe(queue[0].ready, Effect.void)
-      else queues.delete(sessionID)
-    }
-    return {
-      release,
-      run: <A, E, R>(action: Effect.Effect<A, E, R>) => Effect.suspend(() => ticket.released
-        ? Effect.interrupt
-        : Deferred.await(ticket.ready).pipe(Effect.andThen(action))).pipe(Effect.ensuring(Effect.sync(release))),
-    }
-  }
+// Reads can repair an interrupted toggle. Drain any resulting write before
+// releasing the session reservation to another caller.
+function drain<A>(action: Effect.Effect<A>) {
+  return checked(action).pipe(Effect.uninterruptible)
+}
 
-  function serialized<A, E, R>(sessionID: string, action: Effect.Effect<A, E, R>) {
-    return Effect.suspend(() => reserveSession(sessionID).run(action))
-  }
+export function createStore(storage: Storage, queues: SessionQueues = new Map()) {
+  const { reserveSession, serialized } = sessionQueue(queues)
 
   const read = Effect.fnUntraced(function* (sessionID: string) {
     const key = settingsKey(sessionID)
@@ -78,6 +60,7 @@ export function createStore(storage: Storage, queues: SessionQueues = new Map())
       }
       yield* storage.remove(settingsKey(sessionID))
     }
+    // Older registrations can still write an opt-out after the startup sweep.
     const raw = yield* storage.get(legacyStateKey(sessionID))
     if (raw === undefined) return { sessionID }
     const prior = legacySetting(sessionID, raw)
@@ -89,7 +72,7 @@ export function createStore(storage: Storage, queues: SessionQueues = new Map())
     if (!sessionID) throw new StoreError()
     const current = yield* state(sessionID)
     if (!valid()) return null
-    const prepared: z.infer<typeof Setting> = {
+    const prepared: SettingRecord = {
       sessionID, enabled, setting: current.enabled === undefined ? {} : { previous: current.enabled },
     }
     yield* storage.set(settingsKey(sessionID), prepared)
@@ -100,19 +83,14 @@ export function createStore(storage: Storage, queues: SessionQueues = new Map())
     return prepared
   })
 
-  const commit = Effect.fnUntraced(function* (prepared: SessionState) {
-    const record = Setting.parse(prepared)
-    if (!record.setting) throw new StoreError()
-    yield* write(record.sessionID, record.enabled)
-  })
-
-  const setEnabled = Effect.fnUntraced(function* (sessionID: string, enabled: boolean) {
-    const prepared = yield* prepareEnabled(sessionID, enabled, () => true)
-    if (prepared) yield* commit(prepared)
+  const commit = Effect.fnUntraced(function* (prepared: SettingRecord) {
+    if (!prepared.setting) throw new StoreError()
+    yield* write(prepared.sessionID, prepared.enabled)
   })
 
   const migrateState = Effect.fnUntraced(function* (sessionID: string) {
     const key = legacyStateKey(sessionID)
+    // Another location may have migrated or deleted this row since the scan.
     const legacy = legacySetting(sessionID, yield* storage.get(key))
     if (!legacy) return
     const target = settingsKey(sessionID)
@@ -151,13 +129,12 @@ export function createStore(storage: Storage, queues: SessionQueues = new Map())
   return {
     reserveSession,
     serialized,
-    migrate: () => checked(migrateLegacy(storage, (id) => serialized(id, Effect.uninterruptible(migrateState(id))))),
-    state: (sessionID: string) => checked(state(sessionID)).pipe(Effect.uninterruptible),
-    setEnabled: (sessionID: string, enabled: boolean) => serialized(sessionID, checked(setEnabled(sessionID, enabled)).pipe(Effect.uninterruptible)),
-    prepareEnabled: (sessionID: string, enabled: boolean, valid: () => boolean) => checked(prepareEnabled(sessionID, enabled, valid)).pipe(Effect.uninterruptible),
-    commit: (prepared: SessionState) => checked(commit(prepared)).pipe(Effect.uninterruptible),
-    rollback: (sessionID: string) => checked(state(sessionID)).pipe(Effect.asVoid, Effect.uninterruptible),
-    purge: (sessionID: string) => checked(purge(sessionID)).pipe(Effect.uninterruptible),
+    migrate: () => checked(migrateLegacy(storage, id => serialized(id, Effect.uninterruptible(migrateState(id))))),
+    state: (sessionID: string) => drain(state(sessionID)),
+    prepareEnabled: (sessionID: string, enabled: boolean, valid: () => boolean) => drain(prepareEnabled(sessionID, enabled, valid)),
+    commit: (prepared: SettingRecord) => drain(commit(prepared)),
+    rollback: (sessionID: string) => drain(state(sessionID)).pipe(Effect.asVoid),
+    purge: (sessionID: string) => drain(purge(sessionID)),
     owners: (after?: string) => checked(owners(after)),
   }
 }

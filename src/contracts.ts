@@ -4,30 +4,32 @@ export const PLUGIN_ID = "opencode-english-teacher"
 export const RPC_ID = "english-teacher"
 export const PROTOCOL_VERSION = 1
 
-export const ModelRefSchema = z.object({
+export const MAX_PREVIEW = 240
+export const RequestID = z.string().min(1).max(200)
+
+const ModelRefSchema = z.object({
   providerID: z.string().min(1),
   id: z.string().min(1),
   variant: z.string().min(1).optional(),
 }).strict()
 
-export const CorrectionSchema = z.object({
+const CorrectionSchema = z.object({
   original: z.string().min(1).max(300),
   replacement: z.string().max(300),
   explanation: z.string().max(180).optional(),
 }).strict()
 
-export const AnalysisSchema = z.object({
-  corrections: z.array(CorrectionSchema).max(5),
-}).strict()
+const corrections = z.array(CorrectionSchema).max(5)
+export const AnalysisSchema = z.object({ corrections }).strict()
 
 export const CommentSchema = z.object({
   id: z.string().min(1),
   sessionID: z.string().min(1),
-  preview: z.string().max(240),
+  preview: z.string().max(MAX_PREVIEW),
   sourceTime: z.number().finite(),
   completedAt: z.number().finite(),
   model: ModelRefSchema,
-  corrections: z.array(CorrectionSchema).min(1).max(5),
+  corrections: corrections.min(1),
 }).strict()
 
 export const StatusSchema = z.object({

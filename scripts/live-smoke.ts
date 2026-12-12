@@ -1,7 +1,8 @@
 import assert from "node:assert/strict"
 import { spawn } from "node:child_process"
 import { dirname, join } from "node:path"
-import { makePrompt, parseCorrections, prepareText } from "../src/analysis.ts"
+import { makePrompt, parseCorrections } from "../src/analysis.ts"
+import { prepareText } from "../src/filter.ts"
 
 if (!process.argv.includes("--allow-usage")) {
   throw new Error("Live tests consume provider usage. Run with --allow-usage after obtaining permission.")
@@ -29,13 +30,14 @@ async function generate(prompt: string): Promise<string> {
   })
   let output = ""
   let errorBytes = 0
-  child.stdout.on("data", chunk => { output += chunk.toString() })
+  child.stdout.setEncoding("utf8")
+  child.stdout.on("data", chunk => { output += chunk })
   child.stderr.on("data", chunk => { errorBytes += chunk.length })
   const timer = setTimeout(() => child.kill(), 120_000)
   try {
     const code = await new Promise<number | null>((resolve, reject) => {
       child.once("error", reject)
-      child.once("exit", resolve)
+      child.once("close", resolve)
     })
     assert.equal(code, 0, `Live generation failed (exit ${code}; ${errorBytes} diagnostic bytes, not printed).`)
     const result = JSON.parse(output) as { data?: { text?: unknown } }

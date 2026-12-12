@@ -1,5 +1,5 @@
 import type { Comment, CommentList, Status, View } from "../src/contracts.ts"
-import type { TeacherRemote } from "../src/ui/client.ts"
+import { PAGE_SIZE, type TeacherRemote } from "../src/ui/client.ts"
 
 export function comment(id: string, long = false): Comment {
   return {
@@ -29,7 +29,7 @@ export function fixture(items = [comment("newest"), comment("older")]) {
     async list(cursor) {
       const index = cursor === undefined ? 0 : data.items.findIndex(item => item.id === cursor) + 1
       if (cursor !== undefined && index === 0) throw { type: "unavailable", message: "Expired cursor", data: null }
-      const items = data.items.slice(index, index + 20)
+      const items = data.items.slice(index, index + PAGE_SIZE)
       return { items, total: data.items.length, next: index + items.length < data.items.length ? items.at(-1)!.id : null }
     },
     async setEnabled(enabled) { data.enabled = enabled; return status() },

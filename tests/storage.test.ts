@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { Deferred, Effect, Fiber } from "effect"
-import { createStore, StoreError, type SessionQueues } from "../src/storage.ts"
-import { memoryStorage } from "./server-fixtures.ts"
+import { Deferred, Effect, Fiber, Scheduler } from "effect"
+import type { SessionQueues } from "../src/session-queue.ts"
+import { createStore, StoreError } from "../src/storage.ts"
+import { memoryStorage, writeSetting } from "./server-fixtures.ts"
 
 const key = (id: string) => `v2/settings/${encodeURIComponent(id)}`
 
@@ -14,10 +15,10 @@ test("only explicit overrides get a durable key; reads and forks do not initiali
     assert.deepEqual(yield* store.owners(), { ids: [], next: undefined })
     assert.equal(memory.data.size, 0)
     const child = "one/fork %🦉"
-    yield* store.setEnabled("one", false)
+    yield* writeSetting(store, "one", false)
     assert.deepEqual(yield* store.state(child), { sessionID: child })
-    yield* store.setEnabled(child, false)
-    yield* store.setEnabled(child, true)
+    yield* writeSetting(store, child, false)
+    yield* writeSetting(store, child, true)
     const reload = createStore(memory.storage)
     assert.deepEqual(yield* reload.state("one"), { sessionID: "one", enabled: false })
     assert.deepEqual([...memory.data.keys()], [key("one"), key(child)])
@@ -69,7 +70,7 @@ test("deletion reconciliation pages settings directly and skips unknown records 
     memory.data.set(key("000"), { version: 3, enabled: false })
     memory.data.set(key("001"), { sessionID: "\ud800", enabled: false })
     memory.data.set(key("002"), { sessionID: "other", enabled: false })
-    for (let i = 0; i < 30; i++) yield* store.setEnabled(`session-${i}`, false)
+    for (let i = 0; i < 30; i++) yield* writeSetting(store, `session-${i}`, false)
     const first = yield* store.owners()
     assert.ok(first.next)
     const second = yield* store.owners(first.next)
@@ -81,6 +82,41 @@ test("deletion reconciliation pages settings directly and skips unknown records 
     assert.ok((yield* Effect.flip(store.purge("000"))) instanceof StoreError)
     assert.deepEqual(memory.data.get(key("000")), { version: 3, enabled: false })
   }))
+})
+
+test("interrupting serialized immediately after reservation releases the session before the action starts", async () => {
+  const queues: SessionQueues = new Map()
+  const store = createStore(memoryStorage().storage, queues)
+  const scheduler = new Scheduler.MixedScheduler()
+  // Yield at the first opportunity after enqueueing, independent of the runtime's operation budget.
+  scheduler.shouldYield = () => queues.has("one")
+  let entered = false
+  const fiber = Effect.runFork(store.serialized("one", Effect.sync(() => { entered = true })), { scheduler })
+  scheduler.shouldYield = () => false
+  assert.equal(queues.get("one")?.length, 1)
+  await Effect.runPromise(Fiber.interrupt(fiber))
+  assert.equal(entered, false)
+  assert.equal(queues.size, 0)
+  assert.equal(await Effect.runPromise(store.serialized("one", Effect.succeed("next"))), "next")
+})
+
+test("a stalled session discards canceled waiters without reordering live reservations", async () => {
+  const queues: SessionQueues = new Map()
+  const store = createStore(memoryStorage().storage, queues)
+  const holder = store.reserveSession("one")
+  const canceled = Array.from({ length: 1_000 }, () => store.reserveSession("one"))
+  const first = store.reserveSession("one")
+  const last = store.reserveSession("one")
+  const order: string[] = []
+  const follower = Effect.runFork(last.run(Effect.sync(() => order.push("last"))))
+  for (const waiter of canceled) waiter.release()
+  assert.ok(queues.get("one")!.length <= 6, "three live tickets should retain at most three canceled waiters")
+  assert.equal(order.length, 0)
+  holder.release()
+  await Effect.runPromise(first.run(Effect.sync(() => order.push("first"))))
+  await Effect.runPromise(Fiber.join(follower))
+  assert.deepEqual(order, ["first", "last"])
+  assert.equal(queues.size, 0)
 })
 
 test("a canceled middle reservation cannot bypass its holder; reservations are shared only across the supplied host queues", async () => {

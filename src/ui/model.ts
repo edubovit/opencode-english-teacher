@@ -16,7 +16,19 @@ export interface TeacherState {
   deleted?: boolean
 }
 
-const initialState: TeacherState = { mode: "comment", loading: false, toggling: false, listLoading: false, pageIndex: 0, selected: 0, listStale: false }
+const initialState: TeacherState = {
+  mode: "comment",
+  loading: false,
+  toggling: false,
+  listLoading: false,
+  pageIndex: 0,
+  selected: 0,
+  listStale: false,
+}
+
+function knownTotal({ view, page }: TeacherState) {
+  return Math.max(view?.total ?? 0, view?.status.count ?? 0, page?.total ?? 0)
+}
 
 function unavailable(error: unknown) {
   return typeof error === "object" && error !== null && "type" in error && error.type === "unavailable"
@@ -24,15 +36,17 @@ function unavailable(error: unknown) {
 
 export class TeacherModel {
   state = { ...initialState }
-  private scope = new AbortController()
-  private readers = new Set<(state: TeacherState) => void>()
-  private refreshQueued = false
-  private changes = 0
-  private cursors: (string | undefined)[] = [undefined]
+  private readonly remote: TeacherRemote
+  private readonly readers = new Set<(state: TeacherState) => void>()
+  private disposed = false
   private viewRequest?: AbortController
-  private pageRequest?: AbortController
+  private listRequest?: { controller: AbortController; paging: boolean; stale: boolean }
+  private refreshQueued = false
+  private cursors: (string | undefined)[] = [undefined]
 
-  constructor(private remote: TeacherRemote) {}
+  constructor(remote: TeacherRemote) {
+    this.remote = remote
+  }
 
   subscribe(listener: (state: TeacherState) => void) {
     this.readers.add(listener)
@@ -40,45 +54,51 @@ export class TeacherModel {
   }
 
   private publish(state: TeacherState) {
-    if (this.scope.signal.aborted) return
+    if (this.disposed) return
     this.state = state
     this.readers.forEach(listener => listener(state))
   }
 
   private update(patch: Partial<TeacherState>) {
-    this.publish({ ...this.state, ...patch })
+    const next = { ...this.state, ...patch }
+    // Either pane can finish first. A late page must not hide a newer count.
+    if (next.page && next.page.total < knownTotal(next)) next.listStale = true
+    this.publish(next)
+  }
+
+  private cancelList() {
+    this.listRequest?.controller.abort()
+    this.listRequest = undefined
+  }
+
+  private cancelRequests() {
+    this.viewRequest?.abort()
+    this.viewRequest = undefined
+    this.cancelList()
   }
 
   private reset(error?: string, deleted = false) {
-    this.scope.abort()
-    this.scope = new AbortController()
-    this.viewRequest = undefined
-    this.pageRequest = undefined
+    this.cancelRequests()
     this.cursors = [undefined]
     this.refreshQueued = false
-    this.changes = 0
     const mode = deleted ? "comment" : this.state.mode
     this.publish({ ...initialState, mode, error, listError: mode === "list" ? error : undefined, deleted })
   }
 
   deleted() {
-    if (this.scope.signal.aborted) return
+    if (this.disposed) return
     this.reset("The source session was deleted.", true)
     this.dispose()
   }
 
   async reconnect(): Promise<void> {
-    if (this.scope.signal.aborted) return
+    if (this.disposed) return
     this.reset()
     await Promise.all([this.refresh(), this.loadPage(0)])
   }
 
-  private knownTotal() {
-    return Math.max(this.state.view?.total ?? 0, this.state.page?.total ?? 0)
-  }
-
   async refresh() {
-    if (this.scope.signal.aborted) return
+    if (this.disposed) return
     if (this.state.loading || this.state.toggling) {
       this.refreshQueued = true
       return
@@ -88,43 +108,53 @@ export class TeacherModel {
   }
 
   changed() {
-    this.changes++
-    this.update({ listStale: !!this.state.page })
+    if (this.disposed) return
+    if (this.listRequest) this.listRequest.stale = true
+    if (this.state.page) this.update({ listStale: true })
     void this.refresh()
   }
 
-  private flush() {
-    if (!this.refreshQueued || this.scope.signal.aborted) return
+  private refreshIfNeeded() {
+    const { loading, toggling, mode, view } = this.state
+    if (loading || toggling) return
+    const behind = mode === "comment" && view && view.total < knownTotal(this.state)
+    if (!this.refreshQueued && !behind) return
     this.refreshQueued = false
     void this.refresh()
   }
 
-  private async load(selection: Selection) {
-    if (this.scope.signal.aborted || this.state.toggling) return
-    // Refreshes queue while loading, but explicit navigation supersedes a pending read.
+  private beginView(action: "loading" | "toggling") {
+    // Explicit navigation can supersede a read. Refreshes wait for the selected view.
     this.viewRequest?.abort()
     const request = new AbortController()
     this.viewRequest = request
-    const signal = AbortSignal.any([request.signal, this.scope.signal])
-    const total = this.knownTotal()
-    this.update({ loading: true, error: undefined })
+    const total = knownTotal(this.state)
+    this.update({ [action]: true, error: undefined })
+    return { signal: request.signal, total }
+  }
+
+  private finishView(view: View) {
+    this.viewRequest = undefined
+    this.update({ view, loading: false, toggling: false })
+    this.refreshIfNeeded()
+  }
+
+  private async load(selection: Selection) {
+    if (this.disposed || this.state.toggling) return
+    const { signal, total } = this.beginView("loading")
     let view: View
     try {
       view = await this.remote.view(selection, signal)
     } catch (error) {
       if (signal.aborted) return
       if (selection.direction && unavailable(error)) return this.reconnect()
-      this.reset("Could not load comments. Press r to retry; check the server plugin and connection.")
+      this.reset("Could not load comments. Press r to retry. Check the connection and server plugin.")
       return
-    } finally {
-      if (this.viewRequest === request) this.viewRequest = undefined
     }
     if (signal.aborted) return
     const lostSelection = selection.id !== undefined && !selection.direction && view.comment?.id !== selection.id
     if (view.total < total || lostSelection) return this.reconnect()
-    const page = this.state.page
-    this.update({ view, loading: false, listStale: this.state.listStale || !!page && view.total > page.total })
-    this.flush()
+    this.finishView(view)
   }
 
   async navigate(direction: "older" | "newer") {
@@ -135,97 +165,109 @@ export class TeacherModel {
   }
 
   async toggle() {
-    const { signal } = this.scope
     const view = this.state.view
-    if (!view?.status.eligible || this.state.loading || this.state.toggling || signal.aborted) return
-    const total = this.knownTotal()
-    this.update({ toggling: true, error: undefined })
+    if (this.disposed || !view?.status.eligible || this.state.loading || this.state.toggling) return
+    const { signal, total } = this.beginView("toggling")
     let status: View["status"]
     try {
       status = await this.remote.setEnabled(!view.status.enabled, signal)
     } catch {
-      if (!signal.aborted) this.reset("Could not change analysis. Press r to reload the server-owned setting.")
+      if (!signal.aborted) this.reset("Could not change analysis. Press r to check the current setting.")
       return
     }
     if (signal.aborted) return
     if (status.count < total) return this.reconnect()
-    this.update({ view: { ...view, status }, toggling: false })
-    this.flush()
+    this.finishView({ ...view, status })
   }
 
   async openList() {
-    if (this.scope.signal.aborted || this.state.listLoading) return
-    const { page, pageIndex, selected, listStale } = this.state
+    if (this.disposed || this.state.listLoading) return
+    const { page, pageIndex, listStale } = this.state
     this.update({ mode: "list" })
-    if (!page || listStale) await this.loadPage(pageIndex, false, page?.items[selected]?.id)
+    if (!page || listStale) await this.loadPage(pageIndex)
   }
 
-  back() {
-    this.pageRequest?.abort()
-    this.pageRequest = undefined
+  private leaveList() {
+    this.cancelList()
     this.update({ mode: "comment", listLoading: false })
   }
 
-  async refreshList() {
-    await this.loadPage(0, false, this.state.page?.items[this.state.selected]?.id)
+  back() {
+    this.leaveList()
+    this.refreshIfNeeded()
   }
 
-  private async loadPage(index: number, last = false, selectedID?: string) {
-    if (this.scope.signal.aborted || this.state.mode !== "list") return
-    this.pageRequest?.abort()
-    const request = new AbortController()
-    this.pageRequest = request
-    const signal = AbortSignal.any([request.signal, this.scope.signal])
-    const changes = this.changes
-    const total = this.knownTotal()
+  refreshList() {
+    return this.loadPage(0)
+  }
+
+  private async loadPage(index: number, focus: "preserve" | "first" | "last" = "preserve") {
+    if (this.disposed || this.state.mode !== "list") return
+    this.cancelList()
+    const request = { controller: new AbortController(), paging: focus !== "preserve", stale: false }
+    this.listRequest = request
+    const { signal } = request.controller
+    const total = knownTotal(this.state)
     this.update({ listLoading: true, listError: undefined })
+    let page: CommentList
     try {
-      const page = await this.remote.list(this.cursors[index], signal)
-      if (signal.aborted) return
-      if (page.total < total) return this.reconnect()
-      const preserved = selectedID ? page.items.findIndex(item => item.id === selectedID) : -1
-      this.cursors.length = index + 1
-      this.update({ page, pageIndex: index, selected: preserved >= 0 ? preserved : last ? Math.max(0, page.items.length - 1) : 0, listStale: this.changes !== changes })
+      page = await this.remote.list(this.cursors[index], signal)
     } catch (error) {
       if (signal.aborted) return
       if (index > 0 && unavailable(error)) return this.reconnect()
       this.reset("Could not load the comment list. Press r to retry.")
-    } finally {
-      if (this.pageRequest === request) {
-        this.pageRequest = undefined
-        this.update({ listLoading: false })
-      }
+      return
     }
+    if (signal.aborted) return
+    if (page.total < total) return this.reconnect()
+
+    let selected = 0
+    if (focus === "last") selected = Math.max(0, page.items.length - 1)
+    if (focus === "preserve") {
+      const id = this.state.page?.items[this.state.selected]?.id
+      selected = Math.max(0, page.items.findIndex(item => item.id === id))
+    }
+    this.listRequest = undefined
+    this.cursors.length = index + 1
+    if (page.next) this.cursors.push(page.next)
+    this.update({ page, pageIndex: index, selected, listLoading: false, listStale: request.stale })
+  }
+
+  private selectablePage() {
+    // Keep visible rows interactive during refresh, but wait for an explicit page turn.
+    if (this.state.mode === "list" && !this.listRequest?.paging) return this.state.page
   }
 
   async page(direction: "older" | "newer") {
-    if (this.state.listLoading) return
+    const page = this.selectablePage()
+    if (!page) return
+    const { pageIndex } = this.state
     if (direction === "newer") {
-      if (this.state.pageIndex > 0) await this.loadPage(this.state.pageIndex - 1, true)
-    } else if (this.state.page?.next) {
-      this.cursors[this.state.pageIndex + 1] = this.state.page.next
-      await this.loadPage(this.state.pageIndex + 1)
+      if (pageIndex > 0) await this.loadPage(pageIndex - 1, "last")
+    } else if (page.next) {
+      await this.loadPage(pageIndex + 1, "first")
     }
   }
 
   async select(delta: number) {
-    if (this.state.listLoading || !this.state.page) return
+    const page = this.selectablePage()
+    if (!page) return
     const selected = this.state.selected + delta
     if (selected < 0) await this.page("newer")
-    else if (selected >= this.state.page.items.length) await this.page("older")
+    else if (selected >= page.items.length) await this.page("older")
     else this.update({ selected })
   }
 
   async openSelected() {
-    const item = this.state.page?.items[this.state.selected]
-    if (!item || this.state.mode !== "list" || this.state.listLoading || this.state.toggling) return
-    this.back()
+    const item = this.selectablePage()?.items[this.state.selected]
+    if (!item || this.state.toggling) return
+    this.leaveList()
     await this.load({ id: item.id })
   }
 
   dispose() {
-    this.scope.abort()
-    this.pageRequest?.abort()
+    this.disposed = true
+    this.cancelRequests()
     this.readers.clear()
   }
 }

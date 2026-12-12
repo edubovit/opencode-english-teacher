@@ -3,7 +3,6 @@ import { spawn, spawnSync, type ChildProcess } from "node:child_process"
 import { createHash, randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises"
-import { createServer, type ServerResponse } from "node:http"
 import { createRequire } from "node:module"
 import { tmpdir } from "node:os"
 import { dirname, join, resolve, sep } from "node:path"
@@ -12,23 +11,23 @@ import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { OpenCode, type OpenCodeClient, type RpcEventPayload } from "@opencode/client"
 import { EnglishTeacher } from "../src/rpc.ts"
-import { PLUGIN_ID, type Correction } from "../src/contracts.ts"
+import { PLUGIN_ID } from "../src/contracts.ts"
+import { headerEvidence, providerID, syntheticProvider } from "./host-provider.ts"
 
+export { providerID, type Captured, type Wire } from "./host-provider.ts"
 export const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..")
-export const providerID = "english-smoke-fixture"
 const hostVersion = "2.5.1"
-const hostRevision = "d98c6c183c72d0f9aa66108721b2a27c04936df2"
-const headerEvidence = {
-  revision: hostRevision,
-  session: `https://github.com/anomalyco/opencode/blob/${hostRevision}/packages/core/src/session/model-request.ts`,
-  stateless: `https://github.com/anomalyco/opencode/blob/${hostRevision}/packages/core/src/generate.ts`,
-}
-const teacherContract = "You are an English writing teacher, not a coding assistant."
 export const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
-export type Wire = { model: string; messages: { role: string; content: unknown }[]; stream?: boolean; tools?: unknown[]; [key: string]: unknown }
-export type Captured = { kind: "teacher" | "coding"; wire: Wire; sessionID?: string; attribution: string; closed: boolean; finished: boolean }
-type Reply = { text: string; held?: boolean }
 export type CorrectedEvent = RpcEventPayload<typeof EnglishTeacher, "corrected">
+
+export async function within<T>(task: Promise<T>, timeout: number, label: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const expired = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`Timed out: ${label}`)), timeout)
+  })
+  try { return await Promise.race([task, expired]) }
+  finally { clearTimeout(timer) }
+}
 
 export async function fingerprint(directory: string, nested = false): Promise<string> {
   const hash = createHash("sha256")
@@ -41,20 +40,7 @@ export async function fingerprint(directory: string, nested = false): Promise<st
   return hash.digest("hex")
 }
 
-export async function fixture(options: { plugin?: string; pack?: boolean; upgradeFrom?: string } = {}) {
-  const executable = process.env.OPENCODE_BIN ?? (process.platform === "win32"
-    ? join(dirname(process.execPath), "node_modules", "@opencode", "cli", "bin", "opencode.exe") : "opencode")
-  assert.ok(!/\.(cmd|ps1)$/i.test(executable), "OPENCODE_BIN must name the native executable, not an npm shim")
-  const base = join(tmpdir(), "opencode")
-  await mkdir(base, { recursive: true })
-  const root = await mkdtemp(join(base, "english-host-smoke-"))
-  const workspace = join(root, "workspace")
-  const configDirectory = join(root, "config", "opencode")
-  const configPath = join(configDirectory, "opencode.json")
-  const password = `synthetic-${randomUUID()}`
-  const providerKey = `fixture-${randomUUID()}`
-  const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`
-  const deadline = AbortSignal.timeout(600_000)
+async function isolatedEnvironment(root: string, workspace: string, configDirectory: string, password: string) {
   const env: NodeJS.ProcessEnv = {}
   for (const key of ["PATH", "SystemRoot", "WINDIR", "COMSPEC", "PATHEXT", "OS", "PROCESSOR_ARCHITECTURE"]) {
     if (process.env[key]) env[key] = process.env[key]
@@ -80,29 +66,70 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
   await writeFile(env.npm_config_userconfig!, "")
   await writeFile(env.npm_config_globalconfig!, "")
   await writeFile(env.OPENCODE_MODELS_PATH!, "{}")
-  const version = spawnSync(executable, ["--version"], { cwd: workspace, env, encoding: "utf8", timeout: 20_000, windowsHide: true })
-  assert.equal(version.status, 0, `Cannot execute native OpenCode; set OPENCODE_BIN. Artifacts: ${root}`)
-  assert.equal(version.stdout.trim(), `opencode v${hostVersion}`, `This harness targets OpenCode ${hostVersion}; set OPENCODE_BIN`)
+  return env
+}
+
+async function installPacked(source: string, root: string, workspace: string, env: NodeJS.ProcessEnv, log: (output: string) => void) {
+  let npm = process.env.NPM_CLI ?? join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")
+  if (!process.env.NPM_CLI) {
+    try { npm = join(dirname(createRequire(import.meta.url).resolve("npm/package.json")), "bin", "npm-cli.js") } catch {}
+  }
+  await access(npm)
+  const runNpm = (args: string[], cwd: string) => {
+    const result = spawnSync(process.execPath, [npm, ...args], {
+      cwd, env, encoding: "utf8", timeout: 180_000, killSignal: "SIGKILL", maxBuffer: 4_000_000, windowsHide: true,
+    })
+    log(result.stdout + result.stderr)
+    if (result.error) throw result.error
+    assert.equal(result.status, 0, `Isolated npm ${args[0]} failed; see artifacts at ${root}`)
+    return result.stdout
+  }
+  const packResult: unknown = JSON.parse(runNpm(["pack", source, "--json", "--ignore-scripts", "--pack-destination", root], workspace))
+  assert.ok(packResult && typeof packResult === "object", "Unexpected npm pack response")
+  const packed = (Array.isArray(packResult) ? packResult : Object.values(packResult)) as { filename: string }[]
+  assert.equal(packed.length, 1)
+  assert.equal(typeof packed[0].filename, "string")
+  const install = join(root, "install")
+  await mkdir(install)
+  await writeFile(join(install, "package.json"), JSON.stringify({ name: "english-smoke-install", private: true, version: "0.0.0" }))
+  runNpm(["install", join(root, packed[0].filename), "--ignore-scripts", "--no-audit", "--no-fund", "--registry=https://registry.npmjs.org/"], install)
+  const candidate = join(install, "node_modules", PLUGIN_ID)
+  await access(join(candidate, "server.ts"))
+  await access(join(candidate, "tui.ts"))
+  return candidate
+}
+
+export async function fixture(options: { plugin?: string; pack?: boolean; upgradeFrom?: string } = {}) {
+  const executable = process.env.OPENCODE_BIN ?? (process.platform === "win32"
+    ? join(dirname(process.execPath), "node_modules", "@opencode", "cli", "bin", "opencode.exe") : "opencode")
+  assert.ok(!/\.(cmd|ps1)$/i.test(executable), "OPENCODE_BIN must name the native executable, not an npm shim")
+  const base = join(tmpdir(), "opencode")
+  await mkdir(base, { recursive: true })
+  const root = await mkdtemp(join(base, "english-host-smoke-"))
+  const workspace = join(root, "workspace")
+  const configDirectory = join(root, "config", "opencode")
+  const configPath = join(configDirectory, "opencode.json")
+  const password = `synthetic-${randomUUID()}`
+  const providerKey = `fixture-${randomUUID()}`
+  const authorization = `Basic ${Buffer.from(`opencode:${password}`).toString("base64")}`
   const sanitize = (value: string) => value.replaceAll(password, "[test-password]").replaceAll(authorization, "[test-authorization]").replaceAll(providerKey, "[fixture-key]")
     .replace(/Bearer\s+[^\s"']+/gi, "Bearer [redacted]")
+  const deadline = AbortSignal.timeout(600_000)
+  let fixtureError: unknown
+  const fail = (error: unknown) => { fixtureError ??= error }
+  const provider = syntheticProvider(providerKey, fail)
   let stage = "setup"
+  let env: NodeJS.ProcessEnv
   let host: ChildProcess | undefined
   let hostURL = ""
   let hostOutput = ""
-  let fixtureError: unknown
   let client: OpenCodeClient
-  let eventAbort = new AbortController()
-  let eventTask: Promise<void> | undefined
-  let eventConnected = false
+  let events: { controller: AbortController; done: Promise<void> } | undefined
   let locationShutdowns = 0
-  const requests: Captured[] = []
   const corrected: CorrectedEvent[] = []
-  const replies = new Map<string, Reply>()
-  const analyzed = new Set<string>()
-  const holds = new Map<string, { response: ServerResponse; finish(): void; captured: Captured }>()
   const checks: string[] = []
   const source = resolve(options.plugin ?? repository)
-  const sourceFingerprint = await fingerprint(source)
+  let sourceFingerprint: string | undefined
   const legacy = options.upgradeFrom && resolve(options.upgradeFrom)
   const servers: { pid: number; plugin: string }[] = []
   let plugin = source
@@ -114,141 +141,119 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
     finally { db.close() }
   }
 
-  const until = async <T>(condition: () => T | Promise<T>, label: string, timeout = 30_000): Promise<NonNullable<T>> => {
+  function assertHealthy() {
+    deadline.throwIfAborted()
+    if (fixtureError) throw fixtureError
+    assert.ok(!host || (host.exitCode === null && host.signalCode === null), "Owned private host exited unexpectedly")
+  }
+
+  async function quiet(milliseconds = 500) {
+    await delay(milliseconds, undefined, { signal: deadline })
+    assertHealthy()
+  }
+
+  async function until<T>(condition: () => T | Promise<T>, label: string, timeout = 30_000): Promise<NonNullable<T>> {
     const end = Date.now() + timeout
     while (Date.now() < end) {
-      deadline.throwIfAborted()
-      if (fixtureError) throw fixtureError
-      assert.ok(!host || (host.exitCode === null && host.signalCode === null), "Owned private host exited unexpectedly")
-      const value = await condition()
-      if (value) return value as NonNullable<T>
-      await delay(50, undefined, { signal: deadline })
+      assertHealthy()
+      const value = await within(Promise.resolve(condition()), end - Date.now(), label)
+      assertHealthy()
+      if (value) return value
+      const remaining = end - Date.now()
+      if (remaining > 0) await quiet(Math.min(50, remaining))
     }
     throw new Error(`Timed out: ${label}`)
   }
-  const quiet = async (milliseconds = 500) => {
-    await delay(milliseconds, undefined, { signal: deadline })
-    if (fixtureError) throw fixtureError
-  }
-  const provider = createServer((request, response) => {
-    if (request.headers.authorization !== `Bearer ${providerKey}`) {
-      response.writeHead(401).end()
-      return
-    }
-    void (async () => {
-      assert.equal(request.method, "POST", "Unexpected fake-provider method")
-      assert.equal(request.url, "/v1/chat/completions", "Unexpected fake-provider route")
-      let raw = ""
-      for await (const chunk of request) {
-        raw += chunk
-        assert.ok(raw.length < 4 * 1024 * 1024, "Fake-provider request exceeded bound")
-      }
-      const wire = JSON.parse(raw) as Wire
-      assert.ok(Array.isArray(wire.messages), "Missing native chat messages")
-      assert.ok(requests.length < 150, "Unexpected model-call loop")
-      const sessionID = request.headers["x-opencode-session-id"]?.toString()
-      const attribution = request.headers["x-opencode-session"]?.toString()
-      const serialized = JSON.stringify(wire)
-      assert.ok(typeof attribution === "string" && attribution.startsWith("ses"), "Missing request attribution header")
-      assert.equal(serialized.includes(teacherContract), !sessionID, "Session header and fixed teacher contract disagree")
-      const captured: Captured = { wire, kind: sessionID ? "coding" : "teacher", sessionID, attribution, closed: false, finished: false }
-      requests.push(captured)
-      response.on("close", () => { captured.closed = true })
-      let text = "Synthetic assistant response. ASSISTANT_CONTEXT_SENTINEL."
-      let marker: string | undefined
-      if (captured.kind === "teacher") {
-        for (const header of [
-          "x-opencode-session-id", "x-opencode-parent-session-id", "x-opencode-project",
-          "x-session-affinity", "x-session-id", "x-parent-session-id",
-        ]) {
-          assert.equal(request.headers[header], undefined, `Teacher received coding context in ${header}`)
-        }
-        assert.equal(wire.messages.length, 1, "Teacher received conversation context")
-        assert.equal(wire.messages[0].role, "user", "Teacher has an unexpected role")
-        assert.ok(typeof wire.messages[0].content === "string" || (Array.isArray(wire.messages[0].content)
-          && wire.messages[0].content.every(part => part && typeof part === "object" && part.type === "text" && typeof part.text === "string")), "Teacher received non-text parts")
-        const teacherPrompt = typeof wire.messages[0].content === "string" ? wire.messages[0].content
-          : (wire.messages[0].content as { text: string }[]).map(part => part.text).join("")
-        assert.ok(teacherPrompt.startsWith(teacherContract), "Teacher request lost its fixed contract")
-        assert.equal(teacherPrompt.split("ISOLATED_MESSAGE_JSON:").length, 2, "Teacher request has an ambiguous message boundary")
-        assert.equal(wire.tools?.length ?? 0, 0, "Teacher received tools")
-        assert.doesNotMatch(serialized, /PRIOR_CONTEXT_SENTINEL|ASSISTANT_CONTEXT_SENTINEL|REPOSITORY_INSTRUCTIONS_SENTINEL|ATTACHMENT_SENTINEL|SESSION_METADATA_SENTINEL|EARLIER_CORRECTION_SENTINEL|LEGACY_CORRECTION_ONLY_SENTINEL|TOAST_CONTENT_SENTINEL|data:image|image_url|tool_calls/)
-        const matches = [...replies.keys()].filter(key => serialized.includes(key))
-        assert.equal(matches.length, 1, "Teacher did not isolate exactly one submitted input")
-        marker = matches[0]
-        assert.ok(!analyzed.has(marker), "Teacher replayed an already analyzed fixture input")
-        analyzed.add(marker)
-        text = replies.get(marker)!.text
-      }
-      const finish = () => {
-        if (response.destroyed || response.writableEnded) return
-        const envelope = { id: `fixture-${randomUUID()}`, created: 1, model: wire.model }
-        const usage = { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
-        if (wire.stream) {
-          response.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" })
-          response.write(`data: ${JSON.stringify({ ...envelope, object: "chat.completion.chunk", choices: [{ index: 0, delta: { role: "assistant", content: text }, finish_reason: null }] })}\n\n`)
-          response.write(`data: ${JSON.stringify({ ...envelope, object: "chat.completion.chunk", choices: [{ index: 0, delta: {}, finish_reason: "stop" }], usage })}\n\n`)
-          response.end("data: [DONE]\n\n")
-        } else {
-          response.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify({ ...envelope, object: "chat.completion", choices: [{ index: 0, message: { role: "assistant", content: text }, finish_reason: "stop" }], usage }))
-        }
-        captured.finished = true
-      }
-      const codingHold = captured.kind === "coding" && JSON.stringify(wire.messages.at(-1)).includes("coding hold")
-      if (marker && replies.get(marker)!.held || codingHold) {
-        const key = codingHold ? `coding:${sessionID}` : marker!
-        assert.ok(!holds.has(key), "Duplicate held request")
-        holds.set(key, { response, finish, captured })
-      } else finish()
-    })().catch(error => {
-      fixtureError = error
-      if (!response.headersSent) response.writeHead(500)
-      response.end("Synthetic provider contract failed")
-    })
-  })
-  provider.requestTimeout = 45_000
-  provider.headersTimeout = 10_000
 
-  const stop = async () => {
-    eventAbort.abort()
-    await eventTask
-    if (!host || host.exitCode !== null || host.signalCode !== null) return
-    const exited = once(host, "exit")
-    host.kill()
-    const timer = setTimeout(() => host?.kill("SIGKILL"), 8_000)
-    let timeout: ReturnType<typeof setTimeout> | undefined
-    try { await Promise.race([exited, new Promise<never>((_, reject) => { timeout = setTimeout(() => reject(new Error("Owned host did not exit")), 12_000) })]) }
-    finally { clearTimeout(timer); clearTimeout(timeout) }
-    host = undefined
+  async function stop() {
+    events?.controller.abort()
+    const child = host
+    let kill: ReturnType<typeof setTimeout> | undefined
+    try {
+      let exited: Promise<unknown> | undefined
+      if (child?.pid && child.exitCode === null && child.signalCode === null) {
+        exited = once(child, "exit")
+        child.kill()
+        kill = setTimeout(() => {
+          if (child.exitCode === null && child.signalCode === null) child.kill("SIGKILL")
+        }, 8_000)
+      }
+      await within(Promise.all([exited, events?.done]), 12_000, "owned host and event stream shutdown")
+      host = undefined
+      events = undefined
+    } finally { clearTimeout(kill) }
   }
-  const save = async (name: string, value: string) => { await writeFile(join(root, name), sanitize(value)) }
-  const close = async (passed: boolean, error?: unknown) => {
-    let cleanupError: unknown
-    try { await stop() } catch (failure) { cleanupError = failure }
-    for (const hold of holds.values()) hold.response.destroy()
-    provider.closeAllConnections()
-    if (provider.listening) await new Promise<void>((done, reject) => provider.close(error => error ? reject(error) : done()))
-    const unchanged = sourceFingerprint === await fingerprint(source)
-    if (!unchanged) cleanupError = new Error("Production source changed during smoke; result invalidated")
-    await save("host-output.log", hostOutput)
-    await save("host.log", await readFile(join(root, "data", "opencode", "log", "opencode.log"), "utf8").catch(() => ""))
-    await save("requests.json", JSON.stringify(requests, null, 2))
-    await save("result.json", JSON.stringify({ passed: passed && !cleanupError, stage, checks, version: hostVersion, executable, headerEvidence, plugin, servers, sourceFingerprint, sourceUnchanged: unchanged,
-      error: error instanceof Error ? error.stack : error, cleanupError: cleanupError instanceof Error ? cleanupError.message : cleanupError }, null, 2))
-    await rm(configPath, { force: true })
-    if (cleanupError) throw cleanupError
+
+  const save = (name: string, value: string) => writeFile(join(root, name), sanitize(value))
+
+  async function close(passed: boolean, error?: unknown) {
+    const failures: string[] = []
+    async function attempt(action: () => Promise<void> | void) {
+      try { await action() }
+      catch (failure) { failures.push(String(failure)) }
+    }
+
+    // A failed stop, fingerprint or artifact write must not leave the generated credentials on disk.
+    if (passed) await attempt(assertHealthy)
+    await attempt(stop)
+    await attempt(() => within(provider.close(), 5_000, "loopback provider shutdown"))
+    await attempt(() => rm(configPath, { force: true }))
+    await attempt(() => rm(configPath + ".tmp", { force: true }))
+    let unchanged = false
+    if (sourceFingerprint) await attempt(async () => {
+      unchanged = sourceFingerprint === await fingerprint(source)
+      if (!unchanged) throw new Error("Production source changed during smoke; result invalidated")
+    })
+    await attempt(() => save("host-output.log", hostOutput))
+    await attempt(async () => save("host.log", await readFile(join(root, "data", "opencode", "log", "opencode.log"), "utf8").catch(() => "")))
+    await attempt(() => save("requests.json", JSON.stringify(provider.controls.requests, null, 2)))
+    const cleanupError = failures.length ? failures.join("; ") : undefined
+    await save("result.json", JSON.stringify({
+      passed: passed && !cleanupError, stage, checks, version: hostVersion, executable, headerEvidence, plugin, servers,
+      sourceFingerprint, sourceUnchanged: unchanged, error: error instanceof Error ? error.stack : error, cleanupError,
+    }, null, 2))
+    if (cleanupError) throw new Error(sanitize(`Fixture cleanup failed: ${cleanupError}; artifacts: ${root}`))
   }
-  const start = async () => {
+
+  async function subscribe() {
+    let connected = false
+    const controller = new AbortController()
+    const signal = AbortSignal.any([deadline, controller.signal])
+    async function readEvents() {
+      const response = await fetch(`${hostURL}/api/event`, { headers: { authorization }, redirect: "error", signal })
+      assert.ok(response.ok && response.body, "Private event stream failed")
+      let buffered = ""
+      for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
+        buffered += chunk
+        assert.ok(buffered.length < 2_000_000, "Event buffer exceeded bound")
+        let end: number
+        while ((end = buffered.indexOf("\n")) >= 0) {
+          const line = buffered.slice(0, end).trimEnd()
+          buffered = buffered.slice(end + 1)
+          if (!line.startsWith("data:")) continue
+          const event = JSON.parse(line.slice(5))
+          if (event.type === "server.connected") connected = true
+          if (event.type === "location.shutdown" && event.location?.directory === workspace) locationShutdowns++
+          if (event.type === "rpc.english-teacher.corrected") corrected.push(event)
+        }
+      }
+      throw new Error("Private event stream ended")
+    }
+    const done = readEvents().catch(error => { if (!controller.signal.aborted) fail(error) })
+    events = { controller, done }
+    await until(() => connected, "private event subscription")
+  }
+
+  async function start() {
     hostURL = ""
     let output = ""
     host = spawn(executable, ["serve", "--hostname", "127.0.0.1", "--port", "0"], { cwd: workspace, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
-    host.on("error", error => { fixtureError = error })
+    host.on("error", fail)
     for (const stream of [host.stdout, host.stderr]) stream!.on("data", chunk => {
       output = (output + chunk).slice(-256_000)
       hostOutput = (hostOutput + chunk).slice(-2_000_000)
-      hostURL ||= output.match(/server listening on (http:\/\/127\.0\.0\.1:\d+)/)?.[1] ?? ""
     })
-    await until(() => hostURL, "private server startup")
+    hostURL = await until(() => output.match(/server listening on (http:\/\/127\.0\.0\.1:\d+)(?=[/\s])/)?.[1], "private server startup")
     const boundedFetch: typeof fetch = (input, init) => fetch(input, { ...init, redirect: "error",
       signal: AbortSignal.any([deadline, ...(init?.signal ? [init.signal] : []), AbortSignal.timeout(30_000)]) })
     client = OpenCode.make({ baseUrl: hostURL, headers: { authorization }, fetch: boundedFetch })
@@ -257,32 +262,10 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
     assert.equal(info.pid, host.pid, "Connected to a host we do not own")
     assert.ok(resolve(info.paths.tmp).startsWith(root + sep), "Host temp directory is not isolated")
     servers.push({ pid: info.pid, plugin })
-    eventAbort = new AbortController()
-    eventConnected = false
-    eventTask = (async () => {
-      try {
-        const response = await fetch(`${hostURL}/api/event`, { headers: { authorization }, redirect: "error", signal: AbortSignal.any([deadline, eventAbort.signal]) })
-        assert.ok(response.ok && response.body, "Private event stream failed")
-        let buffered = ""
-        for await (const chunk of response.body.pipeThrough(new TextDecoderStream())) {
-          buffered += chunk
-          assert.ok(buffered.length < 2_000_000, "Event buffer exceeded bound")
-          let end: number
-          while ((end = buffered.indexOf("\n")) >= 0) {
-            const line = buffered.slice(0, end).trimEnd()
-            buffered = buffered.slice(end + 1)
-            if (!line.startsWith("data:")) continue
-            const event = JSON.parse(line.slice(5))
-            if (event.type === "server.connected") eventConnected = true
-            if (event.type === "location.shutdown" && event.location?.directory === workspace) locationShutdowns++
-            if (event.type === "rpc.english-teacher.corrected") corrected.push(event)
-          }
-        }
-        if (!eventAbort.signal.aborted) throw new Error("Private event stream ended")
-      } catch (error) { if (!eventAbort.signal.aborted) fixtureError = error }
-    })()
-    await until(() => eventConnected, "private event subscription")
+    await subscribe()
+    await loaded()
   }
+
   let config: Record<string, unknown>
   const writeOptions = async (options: Record<string, unknown>) => {
     config.plugins = ["-opencode.provider.*", { package: pathToFileURL(plugin).href, options }]
@@ -310,31 +293,16 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
   }
 
   try {
+    env = await isolatedEnvironment(root, workspace, configDirectory, password)
+    const version = spawnSync(executable, ["--version"], {
+      cwd: workspace, env, encoding: "utf8", timeout: 20_000, killSignal: "SIGKILL", windowsHide: true,
+    })
+    assert.equal(version.status, 0, `Cannot execute native OpenCode; set OPENCODE_BIN. ${version.error?.message ?? ""}`)
+    assert.equal(version.stdout.trim(), `opencode v${hostVersion}`, `This harness targets OpenCode ${hostVersion}; set OPENCODE_BIN`)
+    sourceFingerprint = await fingerprint(source)
     if (options.pack) {
       stage = "fresh npm pack/install"
-      let npm = process.env.NPM_CLI ?? join(dirname(process.execPath), "node_modules", "npm", "bin", "npm-cli.js")
-      if (!process.env.NPM_CLI) {
-        try { npm = join(dirname(createRequire(import.meta.url).resolve("npm/package.json")), "bin", "npm-cli.js") } catch {}
-      }
-      await access(npm)
-      const runNpm = (args: string[], cwd: string) => {
-        const result = spawnSync(process.execPath, [npm, ...args], { cwd, env, encoding: "utf8", timeout: 180_000, maxBuffer: 4_000_000, windowsHide: true })
-        hostOutput += sanitize(result.stdout + result.stderr)
-        assert.equal(result.status, 0, `Isolated npm ${args[0]} failed; see artifacts at ${root}`)
-        return result.stdout
-      }
-      const packResult: unknown = JSON.parse(runNpm(["pack", source, "--json", "--ignore-scripts", "--pack-destination", root], workspace))
-      assert.ok(packResult && typeof packResult === "object", "Unexpected npm pack response")
-      const packed = (Array.isArray(packResult) ? packResult : Object.values(packResult)) as { filename: string }[]
-      assert.equal(packed.length, 1)
-      assert.equal(typeof packed[0].filename, "string")
-      const install = join(root, "install")
-      await mkdir(install)
-      await writeFile(join(install, "package.json"), JSON.stringify({ name: "english-smoke-install", private: true, version: "0.0.0" }))
-      runNpm(["install", join(root, packed[0].filename), "--ignore-scripts", "--no-audit", "--no-fund", "--registry=https://registry.npmjs.org/"], install)
-      candidate = join(install, "node_modules", PLUGIN_ID)
-      await access(join(candidate, "server.ts"))
-      await access(join(candidate, "tui.ts"))
+      candidate = await installPacked(source, root, workspace, env, output => { hostOutput += sanitize(output) })
       assert.equal(await fingerprint(candidate), sourceFingerprint, "Packed production contents differ from source")
       checks.push("fresh tarball installed with normal peer resolution and registered by file directory (isolated npm config/cache; public package downloads only)")
     }
@@ -345,19 +313,10 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
       assert.notEqual(legacy, source)
     }
     plugin = legacy ?? candidate
-    provider.listen(0, "127.0.0.1")
-    await once(provider, "listening")
-    const address = provider.address()
-    assert.ok(address && typeof address === "object")
-    const model = {
-      capabilities: { tools: true, input: ["text", "image"], output: ["text"] }, limit: { context: 100_000, output: 4096 },
-      variants: [{ id: "low", settings: { reasoningEffort: "low" } }, { id: "high", settings: { reasoningEffort: "high" } }],
-    }
+    const loopback = await provider.listen(AbortSignal.any([deadline, AbortSignal.timeout(10_000)]))
     config = {
       $schema: "https://opencode.ai/config.json", model: `${providerID}/source`,
-      providers: { [providerID]: { package: "@opencode/ai/providers/openai-compatible",
-        settings: { baseURL: `http://127.0.0.1:${address.port}/v1`, apiKey: providerKey, encoding: "none", transport: "http" },
-        models: { source: model, teacher: model, disabled: { ...model, disabled: true } } } },
+      providers: { [providerID]: loopback },
       policies: [{ action: "provider.use", resource: "*", effect: "deny" }, { action: "provider.use", resource: providerID, effect: "allow" }],
       permissions: [{ action: "*", resource: "*", effect: "deny" }, { action: "read", resource: "*", effect: "allow" }],
       agents: {
@@ -371,34 +330,28 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
     await writeOptions({})
     stage = "private host startup"
     await start()
-    await loaded()
   } catch (error) {
-    await close(false, error)
-    throw new Error(`Fixture setup failed; sanitized artifacts: ${root}`, { cause: error })
+    let message = `Fixture setup failed: ${String(error)}; sanitized artifacts: ${root}`
+    try { await close(false, error) }
+    catch (cleanupError) { message += `; ${String(cleanupError)}` }
+    throw new Error(sanitize(message))
   }
 
   return {
-    root, workspace, executable, env, requests, corrected, checks, until, quiet, loaded, writeOptions, save, close, teacherRecords,
+    ...provider.controls,
+    root, workspace, executable, env, corrected, checks, until, quiet, loaded, writeOptions, sanitize, save, close, teacherRecords,
     get locationShutdowns() { return locationShutdowns },
     get client() { return client }, get url() { return hostURL }, get rpc() { return client.rpc(EnglishTeacher) },
     get rpcOptions() { return { location: { directory: workspace }, signal: AbortSignal.any([deadline, AbortSignal.timeout(15_000)]) } },
     stage(label: string) { stage = label; console.log(`SYNTHETIC ONLY: ${label}`) },
-    teachers() { return requests.filter(request => request.kind === "teacher") },
-    reply(marker: string, corrections: Correction[] | string, held = false) {
-      assert.ok(!replies.has(marker), "Fixture markers must be unique")
-      replies.set(marker, { text: typeof corrections === "string" ? corrections : JSON.stringify({ corrections }), held })
-    },
-    held(marker: string) { return holds.get(marker)?.captured },
-    release(marker: string) { const hold = holds.get(marker); assert.ok(hold, "No held request"); hold.finish() },
     async upgrade() {
       assert.ok(legacy && plugin === legacy)
       await stop()
       plugin = candidate
       await writeOptions({})
       await start()
-      await loaded()
     },
-    async restart() { await stop(); await start(); await loaded() },
+    async restart() { await stop(); await start() },
   }
 }
 

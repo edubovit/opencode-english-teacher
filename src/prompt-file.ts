@@ -9,7 +9,7 @@ const maxBytes = 64 * 1024
 
 export class PromptFileError extends Error {
   constructor() {
-    super("The English teacher prompt is unavailable or invalid. Check that the global prompt is a readable, nonblank UTF-8 file no larger than 64 KiB, and that its directory allows initial creation.")
+    super("Check the teacher prompt (english-teacher.md). It must be a readable, nonblank UTF-8 file up to 64 KiB. If missing, allow the server to create it.")
     this.name = "PromptFileError"
   }
 }
@@ -30,7 +30,7 @@ async function initialize(path: string): Promise<void> {
   const file = await open(temporary, "wx", 0o600)
   try {
     try {
-      await file.writeFile(DEFAULT_TEACHER_PROMPT.endsWith("\n") ? DEFAULT_TEACHER_PROMPT : `${DEFAULT_TEACHER_PROMPT}\n`, "utf8")
+      await file.writeFile(`${DEFAULT_TEACHER_PROMPT}\n`, "utf8")
     } finally {
       await file.close()
     }
@@ -55,14 +55,15 @@ export async function readTeacherPrompt(path: string = promptFilePath()): Promis
     try {
       const info = await file.stat()
       if (!info.isFile() || info.size > maxBytes) throw new PromptFileError()
-      const buffer = Buffer.alloc(maxBytes + 1)
+      // One extra byte detects growth during the read without truncating instructions.
+      const buffer = Buffer.alloc(info.size + 1)
       let size = 0
       while (size < buffer.length) {
         const { bytesRead } = await file.read(buffer, size, buffer.length - size, size)
         if (!bytesRead) break
         size += bytesRead
       }
-      if (size > maxBytes) throw new PromptFileError()
+      if (size !== info.size) throw new PromptFileError()
       const prompt = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true }).decode(buffer.subarray(0, size))
       if (!prompt.trim()) throw new PromptFileError()
       return prompt

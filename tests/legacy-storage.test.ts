@@ -1,8 +1,9 @@
 import assert from "node:assert/strict"
 import test from "node:test"
 import { Deferred, Effect, Fiber, type Schema } from "effect"
-import { createStore, StoreError, type SessionQueues } from "../src/storage.ts"
-import { memoryStorage } from "./server-fixtures.ts"
+import type { SessionQueues } from "../src/session-queue.ts"
+import { createStore, StoreError } from "../src/storage.ts"
+import { memoryStorage, writeSetting } from "./server-fixtures.ts"
 
 const settings = (id: string) => `v2/settings/${encodeURIComponent(id)}`
 const legacy = (id: string, suffix = "state") => `v1/session/${encodeURIComponent(id)}/${suffix}`
@@ -10,6 +11,24 @@ const owner = (id: string) => `v1/owners/${encodeURIComponent(id)}`
 const state = (sessionID: string, extra = {}) => ({ version: 1, sessionID, count: 10, ...extra })
 const index = (order: number, id: string) =>
   `index/${String(Number.MAX_SAFE_INTEGER - order).padStart(16, "0")}/${encodeURIComponent(id)}`
+
+test("a late opt-out from a legacy registration is respected until a current choice supersedes it", async () => {
+  await Effect.runPromise(Effect.gen(function* () {
+    const memory = memoryStorage()
+    const queues: SessionQueues = new Map()
+    const first = createStore(memory.storage, queues)
+    const second = createStore(memory.storage, queues)
+    memory.data.set(legacy("old"), state("old", { enabled: false }))
+    yield* first.migrate()
+    yield* second.migrate()
+    assert.deepEqual(yield* first.state("new"), { sessionID: "new" })
+    memory.data.set(legacy("new"), state("new", { enabled: false }))
+    assert.equal((yield* first.state("new")).enabled, false)
+    yield* writeSetting(second, "new", true)
+    assert.equal((yield* first.state("new")).enabled, true)
+    assert.equal((yield* first.state("old")).enabled, false)
+  }))
+})
 
 test("activation sweeps bounded pages of unopened and ownerless v1 feedback by key, never inspecting or importing its value", async () => {
   await Effect.runPromise(Effect.gen(function* () {
@@ -96,7 +115,7 @@ test("unknown state versions and noncanonical or unrelated paths survive migrati
     assert.deepEqual(memory.data, new Map([...keep, [settings("supported"), { sessionID: "supported", enabled: false }]]))
     for (const id of ["unknown", "corrupt", "unknown-field", "wrong-owner", "unreadable-target"]) {
       assert.ok((yield* Effect.flip(store.state(id))) instanceof StoreError)
-      assert.ok((yield* Effect.flip(store.setEnabled(id, true))) instanceof StoreError)
+      assert.ok((yield* Effect.flip(writeSetting(store, id, true))) instanceof StoreError)
     }
     assert.deepEqual(yield* store.state("new"), { sessionID: "new" })
     assert.equal((yield* store.state("has-switch")).enabled, false)
@@ -160,7 +179,7 @@ test("failed migration can retry before or after writing an override without los
     assert.equal(failedRemove.message, failedWrite.message)
     assert.deepEqual(memory.data.get(settings("one")), { sessionID: "one", enabled: false })
     assert.ok(memory.data.has(old))
-    yield* store.setEnabled("one", true)
+    yield* writeSetting(store, "one", true)
     failRemove = false
     yield* createStore(memory.storage).migrate()
     assert.deepEqual([...memory.data], [[settings("one"), { sessionID: "one", enabled: true }]])
@@ -182,7 +201,7 @@ test("concurrent activation migrations cannot overwrite a live toggle while copy
     const migrating = yield* first.migrate().pipe(Effect.forkScoped({ startImmediately: true }))
     yield* Deferred.await(writing)
     const overlapping = yield* later.migrate().pipe(Effect.forkScoped({ startImmediately: true }))
-    const toggling = yield* later.setEnabled("one", true).pipe(Effect.forkScoped({ startImmediately: true }))
+    const toggling = yield* writeSetting(later, "one", true).pipe(Effect.forkScoped({ startImmediately: true }))
     yield* Deferred.succeed(release, undefined)
     yield* Fiber.join(migrating)
     yield* Fiber.join(overlapping)
@@ -229,7 +248,7 @@ test("unloading an activation drains an issued settings copy before yielding its
     yield* Deferred.await(writing)
     const unloading = yield* Fiber.interrupt(migration).pipe(Effect.forkScoped({ startImmediately: true }))
     const later = createStore(memory.storage, queues)
-    const toggling = yield* later.setEnabled("one", true).pipe(Effect.forkScoped({ startImmediately: true }))
+    const toggling = yield* writeSetting(later, "one", true).pipe(Effect.forkScoped({ startImmediately: true }))
     try {
       assert.equal(memory.writes.length, 0)
     } finally {
