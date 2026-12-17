@@ -32,6 +32,8 @@ test("rejects hallucinated, malformed, excessive and unsafe correction output", 
     JSON.stringify({ corrections: [], greeting: "Hello" }),
     JSON.stringify({ corrections: [{ original: "not present", replacement: "replacement" }] }),
     JSON.stringify({ corrections: [{ original: "I has", replacement: "I has" }] }),
+    ...["I  has", " I has\n", "I\thas", "I have [omitted]", "I have\ud800", "I\n \nhave"]
+      .map(replacement => JSON.stringify({ corrections: [{ original: "I has", replacement }] })),
     JSON.stringify({ corrections: [correction, correction] }),
     JSON.stringify({ corrections: Array.from({ length: 6 }, () => correction) }),
     JSON.stringify({ corrections: [{ ...correction, explanation: "x".repeat(181) }] }),
@@ -42,6 +44,18 @@ test("rejects hallucinated, malformed, excessive and unsafe correction output", 
     " ".repeat(16_001),
   ]
   for (const output of outputs) assert.throws(() => parseCorrections(output, "I has [omitted] текст English текст"), AnalysisError)
+})
+
+test("duplicate visible corrections and malformed explanations cannot reach the terminal", () => {
+  const first = { original: "I has", replacement: "I have" }
+  const text = "I has a question. I\nhas a second one."
+  for (const corrections of [
+    [first, { ...first, original: "I\nhas" }],
+    [{ ...first, explanation: "a lone surrogate \udc00" }],
+  ]) {
+    assert.throws(() => parseCorrections(JSON.stringify({ corrections }), text), AnalysisError)
+  }
+  assert.deepEqual(parseCorrections(JSON.stringify({ corrections: [first] }), text), [first])
 })
 
 test("cannot correct synthetic marker fragments or cross a removed HTML block", () => {

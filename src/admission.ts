@@ -27,7 +27,9 @@ export function isEligible(session: SessionSnapshot) {
 
 export interface Admission extends Location {
   sessionID: string
+  // The enqueue event is unique. Cancellation frees its inbox ID for reuse.
   id: string
+  inboxID: string
   order: number
   sourceTime: number
   text: string
@@ -35,24 +37,43 @@ export interface Admission extends Location {
   previousModel?: ModelRef
 }
 
-const Attachment = z.object({
-  mention: z.object({ start: z.number(), end: z.number(), text: z.string() }).optional(),
+const ContextText = z.string().max(MAX_INPUT)
+const Mention = z.object({ start: z.number(), end: z.number(), text: ContextText })
+const List = z.custom<unknown[]>(value => Array.isArray(value) && value.length <= MAX_ATTACHMENTS)
+const Attachments = List.pipe(z.array(z.object({ mention: Mention.optional() }))).optional()
+const DesktopComment = z.object({
+  type: z.string().optional(),
+  text: ContextText.optional(),
+  source: z.object({ subject: ContextText.optional() }).optional(),
+  comment: ContextText.optional(),
+  path: ContextText.optional(),
+  subject: ContextText.optional(),
 })
-const Attachments = z.custom<unknown[]>(value => Array.isArray(value) && value.length <= MAX_ATTACHMENTS)
-  .pipe(z.array(Attachment)).optional()
+const PathAttachment = z.object({
+  name: z.string().optional(),
+  mime: z.string().optional(),
+  path: ContextText.min(1),
+  mentions: List.pipe(z.array(Mention)).optional(),
+})
 const AutomationMarker = z.object({ id: z.string(), run: z.number() })
+const SessionOrigin = z.object({ sessionID: z.string() })
 const UserText = z.object({
   text: z.string(),
   metadata: z.object({
     automation: z.unknown().optional(),
     source: z.unknown().optional(),
     goalID: z.unknown().optional(),
+    sessionOrigin: z.unknown().optional(),
+    displayText: z.unknown().optional(),
+    comments: List.pipe(z.array(DesktopComment)).optional(),
+    attachments: List.pipe(z.array(PathAttachment)).optional(),
   }).optional(),
   files: Attachments,
   agents: Attachments,
   skills: Attachments,
 })
 const AdmissionEvent = z.object({
+  id: RequestID,
   type: z.literal("session.inbox.enqueued"),
   created: z.number().finite(),
   location: LocationSchema,
@@ -74,15 +95,67 @@ const generatedOpenings = [
 ]
 
 function generated({ text, metadata }: z.infer<typeof UserText>) {
+  if (metadata?.sessionOrigin && SessionOrigin.safeParse(metadata.sessionOrigin).success) return true
   if (metadata?.automation && AutomationMarker.safeParse(metadata.automation).success) return true
   if (metadata?.source === "goal" && typeof metadata.goalID === "string") return true
+  // Web Rewind has no attachment metadata. An optional note precedes the frame report.
+  if (text.length <= MAX_INPUT && /(?:^|\n\n)## Rewind \(\d+×\d+ pt, frames \d+\.\.\d+, \d+\.\d{2}s\)(?:\n|$)/u.test(text)) return true
   const opening = text.slice(0, 256).replaceAll("\r\n", "\n")
   return generatedOpenings.some(prefix => opening.startsWith(prefix))
 }
 
-type Mention = NonNullable<z.infer<typeof Attachment>["mention"]>
+// Desktop's model_text puts quotes before the composer text, then path references
+// and notes after it. Use displayText only to confirm a span of the actual prompt.
+function composerText({ text, metadata }: z.infer<typeof UserText>) {
+  const { displayText, comments = [], attachments = [] } = metadata ?? {}
+  if (!comments.length && !attachments.length) {
+    // Queue edits can retain the original suffix after all references were removed.
+    if (metadata?.comments && metadata.attachments && displayText !== undefined && displayText !== text) return ""
+    return text
+  }
+  if (typeof displayText !== "string" || displayText.length > text.length || !displayText.trim()) return ""
 
-function mentionOffset(text: string, { text: label, start, end }: Mention) {
+  // Desktop Rewind fills both text fields from the same generated bundle summary.
+  if (!comments.length && attachments.length === 2 && attachments.every(a => !a.mentions?.length) &&
+      attachments[0].name === "contact.png" && attachments[0].mime === "image/png" &&
+      attachments[1].name === "trace.jsonl" && attachments[1].mime === "application/x-ndjson") return ""
+
+  const notes = comments.filter(c => c.type !== "quote")
+  for (const { type, text: quoted, source, comment } of comments) {
+    if (type !== "quote") continue
+    if (quoted === undefined || quoted.length > text.length) return ""
+    const subject = source?.subject
+    const from = subject === undefined ? "" : `From ${subject}:\n`
+    const quote = quoted.split("\n").map(line => line ? `> ${line}` : ">").join("\n")
+    const prefix = from + quote + (comment ? `\n\n${comment}` : "") + "\n\n"
+    if (!text.startsWith(prefix)) return ""
+    text = text.slice(prefix.length)
+  }
+
+  const [body, ...tail] = text.split(/\n(?=Attached file(?:: | \()|The user (?:made the following comment regarding |referenced ))/u)
+  if (body !== displayText || tail.length !== attachments.length + notes.length) return ""
+  let index = 0
+  for (const { path, mentions } of attachments) {
+    const line = tail[index++]
+    const label = mentions?.[0]?.text
+    if (line !== `Attached file: \`${path}\`` && (!label || line !== `Attached file (${label}): \`${path}\``)) return ""
+  }
+  for (const { type, path, subject, comment } of notes) {
+    const line = tail[index++]
+    const annotated = line.startsWith("The user made the following comment regarding ")
+    if (type === "note" && subject) {
+      // Browser notes can use a live subject different from the one in metadata.
+      if (comment) {
+        if (!annotated || !line.endsWith(`: ${comment}`)) return ""
+      } else if (!line.startsWith("The user referenced ") || !line.endsWith(".")) return ""
+    } else if ((type === undefined || type === "file") && path && comment !== undefined) {
+      if (!annotated || !line.endsWith(` of ${path}: ${comment}`)) return ""
+    } else return ""
+  }
+  return body
+}
+
+function mentionOffset(text: string, { text: label, start, end }: z.infer<typeof Mention>) {
   if (!label || label.length > text.length) return -1
   if (Number.isSafeInteger(start) && start >= 0 && end === start + label.length && text.startsWith(label, start)) {
     return start
@@ -92,14 +165,22 @@ function mentionOffset(text: string, { text: label, start, end }: Mention) {
   return at !== -1 && text.indexOf(label, at + 1) === -1 ? at : -1
 }
 
-export function admittedText({ text, files = [], agents = [], skills = [] }: z.infer<typeof UserText>): string {
-  const count = files.length + agents.length + skills.length
-  if (text.length > MAX_INPUT || count > MAX_ATTACHMENTS) return ""
-  if (!count) return text
+export function admittedText(payload: z.infer<typeof UserText>): string {
+  if (payload.text.length > MAX_INPUT) return ""
+  const { files = [], agents = [], skills = [], metadata } = payload
+  const paths = metadata?.attachments ?? []
+  let count = files.length + agents.length + skills.length
+  for (const path of paths) count += path.mentions?.length || 1
+  if (count > MAX_ATTACHMENTS) return ""
+  const text = composerText(payload)
+  if (!text || !count) return text
 
-  const ranges: [number, number][] = []
+  const mentions = paths.flatMap(path => path.mentions ?? [])
   for (const { mention } of [...files, ...agents, ...skills]) {
-    if (!mention) continue
+    if (mention) mentions.push(mention)
+  }
+  const ranges: [number, number][] = []
+  for (const mention of mentions) {
     const at = mentionOffset(text, mention)
     if (at === -1) return ""
     ranges.push([at, at + mention.text.length])
@@ -111,22 +192,26 @@ export function admittedText({ text, files = [], agents = [], skills = [] }: z.i
     if (start >= end) result += text.slice(end, start) + omitted
     end = Math.max(end, stop)
   }
-  return result + text.slice(end)
+  result += text.slice(end)
+  return result.replaceAll(omitted, "").trim() ? result : ""
 }
 
 export function admissionFromEvent(raw: unknown, owner: Location): Admission | undefined {
   const parsed = AdmissionEvent.safeParse(raw)
   if (!parsed.success || !sameLocation(owner, parsed.data.location)) return
-  const { location, data, durable, created } = parsed.data
+  const { id, location, data, durable, created } = parsed.data
   const { payload } = data.item
   if (generated(payload)) return
+  const text = admittedText(payload)
+  if (!text && payload.text.length <= MAX_INPUT) return
   return {
     ...location,
     sessionID: data.sessionID,
-    id: data.inboxID,
+    id,
+    inboxID: data.inboxID,
     order: durable.seq,
     sourceTime: created,
-    text: admittedText(payload),
+    text,
     sourceLength: payload.text.length,
   }
 }

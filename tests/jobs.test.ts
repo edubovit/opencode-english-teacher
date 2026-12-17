@@ -121,6 +121,45 @@ serverTest("older successes cannot hide a newer resource-limit error", function*
   assert.equal((yield* teacher.status("one")).error, null)
 })
 
+serverTest("inbox cancellation targets one attempt, including queued jobs; re-enqueue is a new admission", function* (f) {
+  const teacher = yield* f.start({ concurrency: 1 })
+  const running = yield* f.request(teacher, 1)
+  yield* teacher.admit(admission(2))
+  yield* teacher.admit({ ...admission(3, "two"), inboxID: "inbox-1" })
+  yield* eventually(() => f.selections.length === 3)
+  yield* teacher.cancelInbox("one", "inbox-2", 4)
+  assert.equal((yield* teacher.status("one")).pending, 1)
+  assert.equal(running.interrupted, false)
+  yield* teacher.cancelInbox("one", "inbox-1", 5)
+  yield* eventually(() => running.interrupted && f.calls.length === 2)
+  assert.equal((yield* teacher.status("two")).pending, 1)
+  yield* Deferred.succeed(f.calls[1].result, clean)
+  yield* settled(teacher, "two")
+  assert.equal((yield* teacher.status("one")).error, null)
+
+  const retry = { ...admission(6), inboxID: "inbox-1" }
+  yield* teacher.admit(retry)
+  yield* teacher.admit(retry)
+  yield* teacher.admit(admission(1))
+  yield* teacher.cancelInbox("one", "inbox-1", 5)
+  yield* eventually(() => f.calls.length === 3)
+  yield* Deferred.succeed(f.calls[2].result, corrected)
+  yield* settled(teacher)
+  assert.deepEqual(f.notifications.map(n => n.commentID), [retry.id])
+  assert.equal(f.calls.length, 3)
+})
+
+serverTest("reusing a cancelled inbox ID keeps published comments distinct and in source order", function* (f) {
+  const teacher = yield* f.start()
+  yield* f.analyze(teacher, 1, corrected)
+  yield* teacher.cancelInbox("one", "inbox-1", 2)
+  yield* teacher.admit({ ...admission(3), inboxID: "inbox-1" })
+  yield* eventually(() => f.calls.length === 2)
+  yield* Deferred.succeed(f.calls[1].result, corrected)
+  yield* settled(teacher)
+  assert.deepEqual((yield* teacher.list("one")).items.map(c => c.id), ["message-3", "message-1"])
+})
+
 serverTest("an older failure cannot replace the status of a newer completed analysis", function* (f) {
   const teacher = yield* f.start()
   yield* teacher.admit(admission(1))

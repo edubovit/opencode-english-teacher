@@ -1,6 +1,7 @@
 import type { Context } from "@opencode/plugin/tui/context"
 import { EnglishTeacher } from "../rpc.ts"
 import type { CommentList, Status, View } from "../contracts.ts"
+import { displayText } from "../display.ts"
 
 export const PAGE_SIZE = 20
 
@@ -42,10 +43,6 @@ export function teacherRemote(api: Pick<Context, "client">, sessionID: string): 
       return call(signal, (rpc, options) => rpc.setEnabled({ sessionID, enabled }, options))
     },
   }
-}
-
-export function displayText(value: string): string {
-  return value.replace(/[\u0000-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/g, " ").replace(/\s+/g, " ").trim()
 }
 
 export function watchTeacher(
@@ -116,7 +113,7 @@ export function watchTeacher(
     const { session } = current
     if (session.parentID || session.metadata?.homeMemoryMaintenance === true || session.location.directory !== event.location.directory) return
     api.ui.toast.show({
-      title: `English teacher · ${displayText(session.title || sessionTitle || sessionID).slice(0, 80)}`,
+      title: `English teacher · ${displayText(session.title || sessionTitle || sessionID, 80)}`,
       message: "New comment available. Open this session and use /english.",
       sessionID,
       variant: "info",

@@ -20,6 +20,33 @@ test("filters blocks and technical tokens while retaining surrounding original p
   }
 })
 
+test("isolates complete JSON objects and arrays on their own lines", () => {
+  for (const block of [
+    '{"message":"Copied words."}',
+    '  [ "Copied words.", {"ok": true} ]  ',
+    '{\n  "data": [null, -1.2e+3,\n\n  {"message": "brackets ] } and \\"quotes\\""}]\n}',
+    '[\n  {"text": "a literal <pre> tag"},\n  "Copied words."\n]\n{"more":"Other words."}',
+  ]) {
+    assert.equal(prepareText(`This are mine.\n${block}\nWhat I should do?`), "This are mine.\n\nWhat I should do?")
+  }
+})
+
+test("JSON detection preserves malformed fragments, Markdown and inline examples", () => {
+  const prose = 'I wrote {"example": true} here.\n[This are mine]\n{"bad": "Still mine",}\n{"fragment":\nMore prose.'
+  assert.equal(prepareText(prose), prose)
+  assert.equal(prepareText('["My notes"](manual)\n- First item.\n  [Read this][ref]\n[omitted] today.'),
+    '"My notes"\n- First item.\n  Read this\n[omitted] today.')
+  assert.equal(prepareText('- My list.\n    {"text":"Copied words."}\n    My continuation.'), "- My list.\n\n    My continuation.")
+  assert.equal(prepareText('Check `before\n{"text":"Some code"}\nafter` today.'), "Check [omitted] today.")
+})
+
+test("omits email addresses while preserving surrounding words and punctuation", () => {
+  assert.equal(prepareText("First.Last+private_tag@sub.example.org"), "")
+  assert.equal(prepareText("Please email first.last+tag@example.com, or me@team.example."), "Please email [omitted], or [omitted].")
+  assert.equal(prepareText("Send to 'o'brien@example.org' today."), "Send to '[omitted]' today.")
+  assert.equal(prepareText("Ask [my team](mailto:me@example.com) about `me@example.com`."), "Ask my team about [omitted].")
+})
+
 test("ignores indented or colorized terminal output, including standalone logs", () => {
   const logs = [
     "  [ERROR] failed to write",
@@ -32,6 +59,14 @@ test("ignores indented or colorized terminal output, including standalone logs",
     "This command are failing.\n\nWhat I should change?")
   assert.equal(prepareText("I see \u001b[32mgreen\u001b[0m text."), "I see green text.")
   assert.equal(prepareText("Check \\\\server\\share\\folder now."), "Check [omitted] now.")
+})
+
+test("strips OSC 8 hyperlink metadata and retains the visible label", () => {
+  for (const [open, end] of [["\u001b]", "\u001b\\"], ["\u001b]", "\u0007"], ["\u009d", "\u009c"]]) {
+    const text = `Read ${open}8;id=private;https://example.com/a;b${end}this guide${open}8;;${end} today.`
+    assert.equal(safeText(text), "Read this guide today.")
+    assert.equal(prepareText(text), "Read this guide today.")
+  }
 })
 
 test("keeps Markdown lists, mixed-language English, and original link labels", () => {
@@ -200,8 +235,11 @@ test("sanitizes terminal controls and normalizes line endings", () => {
   assert.equal(safeText("a\u001bb\u202ec\r\nd"), "abc\nd")
 })
 
-test("handles bounded runs of unmatched Markdown delimiters", { timeout: 1_000 }, () => {
+test("handles long malformed input within the message limit", { timeout: 1_000 }, () => {
   assert.equal(prepareText("[".repeat(64_000)), "")
+  assert.equal(prepareText("[\n".repeat(32_000)), "")
+  assert.equal(prepareText("a".repeat(63_999) + "@").length, 64_000)
+  assert.equal(safeText("\u009d8;;".repeat(16_000)).length, 48_000)
   assert.equal(prepareText(".".repeat(64_000)), "")
   assert.equal(prepareText("a".repeat(64_000)).length, 64_000)
   assert.equal(prepareText("[x](".repeat(16_000)).length, 64_000)

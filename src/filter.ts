@@ -4,9 +4,13 @@ export const omitted = "[omitted]"
 // removed block (a hard boundary) from an inline example inside a link label.
 const removedBlock = "\0"
 const controls = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu
+const hyperlink = /(?:\u001b\]|\u009d)8;[^\u0000-\u001f\u007f-\u009f]*(?:\u0007|\u001b\\|\u009c)/gu
 
 export function safeText(text: string): string {
-  return text.replace(/\r\n?/g, "\n").replace(/(?:\u001b\[|\u009b)[\d;:]*m/gu, "").replace(controls, "")
+  return text.replace(/\r\n?/g, "\n")
+    .replace(hyperlink, "")
+    .replace(/(?:\u001b\[|\u009b)[\d;:]*m/gu, "")
+    .replace(controls, "")
 }
 
 const listMarker = /^[ \t]*(?:[-*+]|\d+[.)])[ \t]+/u
@@ -24,6 +28,40 @@ function listPosition(line: string, indents: number[]) {
   const marker = line.match(listMarker)
   if (marker) indents.push(columns(marker[0]))
   return { base: indents.at(-1) ?? 0, indentedCode: false }
+}
+
+// Scan disjoint candidates once. Only JSON.parse can confirm a whole block;
+// a bracketed Markdown label or a malformed example must keep its prose.
+function withoutJsonBlocks(text: string): string {
+  const opening = /^[ \t]*[{[]/gmu
+  const token = /[{}[\]]|"(?:[^"\\\n]|\\.)*"|true|false|null|[-+\d.eE,: \t\n]+/uy
+  const lineEnd = /[ \t]*(?:\n|$)/uy
+  let cursor = 0
+  let result = ""
+  while (opening.test(text)) {
+    const start = opening.lastIndex - 1
+    let end = opening.lastIndex
+    let depth = 1
+    while (depth) {
+      token.lastIndex = end
+      if (!token.test(text)) break
+      if (text[end] === "{" || text[end] === "[") depth++
+      if (text[end] === "}" || text[end] === "]") depth--
+      end = token.lastIndex
+    }
+    opening.lastIndex = end
+    lineEnd.lastIndex = end
+    if (depth || !lineEnd.test(text)) continue
+    try {
+      JSON.parse(text.slice(start, end))
+    } catch {
+      continue
+    }
+    // Keep multiline inline code and link labels intact until Markdown is processed.
+    result += text.slice(cursor, start) + omitted
+    cursor = end
+  }
+  return result + text.slice(cursor)
 }
 
 // Pair equal-length runs once, even when shorter runs appear inside a code span.
@@ -204,6 +242,7 @@ function referenceLength(lines: string[], index: number): number {
   return length
 }
 
+const email = /(?<![\p{L}\p{N}._%+'-])(?<quote>'?)(?:mailto:)?[\p{L}\p{N}._%+'-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/giu
 const technical = /(?:https?:\/\/|www\.|\b[A-Za-z]:[\\/]|\\\\)[^\s<>]+|(?<!\w)(?:\.{0,2}\/|~\/)[\w./\\-]+|(?<![\w.:/\\-])(?:[\w.-]+[/\\])+[\w./\\-]+|\b[\w]+(?:_[\w]+)+\b|\b[a-z]+(?:[A-Z][a-z0-9]+)+\b/gu
 const logLine = /^\s*(?:\d{4}-\d\d-\d\d[T ][\d:.+-]+|\[?(?:INFO|DEBUG|WARN(?:ING)?|ERROR|TRACE|FATAL)\]?[: ]|Traceback \(|File ".+", line \d+|at [\w.$]+\s*\(|(?:\w*Error|Exception):|(?:PS [^>]*>|\$)\s)/u
 const codeLine = /^\s*(?:import .+ from ["']|(?:const|let|var) [\w$]+\s*=|(?:export )?(?:async )?function \w+\(|(?:class|def) \w+\s*[(:(])/u
@@ -238,22 +277,14 @@ function selectProse(lines: string[]): string {
   if (selected.some(hasLinkSyntax)) selected = replaceParagraphs(selected, linkLabels)
   for (let index = 0; index < selected.length; index++) {
     if (!selected[index]) continue
-    const prose = selected[index].replace(technical, omitted)
+    const prose = selected[index].replace(email, `$<quote>${omitted}`).replace(technical, omitted)
     selected[index] = /\p{Script=Latin}/u.test(prose.replaceAll(omitted, "")) ? prose : ""
   }
   return selected.join("\n").replace(/\n{3,}/g, "\n\n").trim()
 }
 
 export function prepareText(raw: string): string {
-  if (/^\s*[{[]/u.test(raw) && /[}\]]$/u.test(raw.trimEnd())) {
-    try {
-      JSON.parse(raw)
-      return ""
-    } catch {
-      // A Markdown link or ordinary prose may also start with a bracket.
-    }
-  }
-  const text = withoutCodeBlocks(safeText(raw))
+  const text = withoutCodeBlocks(withoutJsonBlocks(safeText(raw)))
   const lines = text.split("\n")
   return selectProse(text.includes("`") ? replaceParagraphs(lines, replaceInlineCode) : lines)
 }

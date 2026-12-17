@@ -4,7 +4,7 @@ import type { ModelRef } from "../src/contracts.ts"
 import { makeHost, resolveSourceModel, type Catalog } from "../src/host.ts"
 import { createTeacher } from "../src/service.ts"
 import { createStore } from "../src/storage.ts"
-import { admission, clean, memoryStorage, model, serverTest, settled } from "./server-fixtures.ts"
+import { admission, availableModel, clean, memoryStorage, model, serverTest, settled } from "./server-fixtures.ts"
 
 const location = { directory: "project" }
 
@@ -59,7 +59,7 @@ serverTest("inherited and configured models must be in the enabled chat catalog;
   const { sourceModel, checkModel, generate } = adapter({
     model: { list: () => Effect.sync(() => {
       lists++
-      return { data: [{ providerID: "other", id: "source-fast" }, { ...model, variants: [{ id: "low" }] }] }
+      return { data: [{ providerID: "other", id: "source-fast" }, availableModel] }
     }) },
     experimental: { generate: { text: (input: { model: ModelRef }) => Effect.sync(() => {
       sent.push({ ...input.model })
@@ -100,9 +100,70 @@ serverTest("inherited and configured models must be in the enabled chat catalog;
   assert.deepEqual(sent.at(-1), model, "validate the selected variant, not the one the teacher overrides")
 })
 
+serverTest("a model must accept and produce text before receiving prose", function* (f) {
+  let capabilities = availableModel.capabilities
+  const { checkModel } = adapter({ model: { list: () => Effect.sync(() => ({ data: [{ ...availableModel, capabilities }] })) } })
+  f.host.checkModel = checkModel
+  const teacher = yield* f.start()
+  for (const [order, value] of [
+    { input: ["audio"], output: ["text"] },
+    { input: ["text"], output: ["image"] },
+  ].entries()) {
+    capabilities = value
+    yield* teacher.admit(admission(order))
+    yield* settled(teacher)
+    assert.match((yield* teacher.status("one")).error!, /unavailable/)
+    assert.equal(f.calls.length, 0)
+  }
+  capabilities = { input: ["image", "text/plain"], output: [] }
+  yield* f.analyze(teacher, 3, clean)
+  assert.equal((yield* teacher.status("one")).error, null)
+})
+
+serverTest("generation errors identify the provider failure without disclosing the response", function* (f) {
+  let failure: object
+  const { generate } = adapter({ experimental: { generate: { text: () => Effect.fail(failure) } } })
+  f.host.generate = generate
+  const teacher = yield* f.start()
+  let order = 0
+  for (const [reason, expected] of [
+    ["authentication", /authenticate/], ["rate_limit", /rate or usage/], ["content_filter", /filtered/],
+    ["invalid_request", /rejected/], ["overloaded", /overloaded/], ["SECRET_UNKNOWN", /provider status/],
+  ] as const) {
+    failure = { _tag: "Generate.ProviderRequestError", reason, message: "SECRET_BODY", providerID: "SECRET_ID" }
+    yield* teacher.admit(admission(++order))
+    yield* settled(teacher)
+    const status = yield* teacher.status("one")
+    assert.match(status.error!, expected)
+    assert.doesNotMatch(status.error!, /SECRET/)
+    assert.equal(status.count, 0)
+  }
+  assert.deepEqual(f.notifications, [])
+})
+
+serverTest("a catalog change during the dispatch ownership lookup prevents transmission", function* (f) {
+  let available = [availableModel]
+  const { sourceModel, checkModel } = adapter({ model: { list: () => Effect.succeed({ data: available }) } })
+  const session = f.host.session
+  let dispatching = false
+  Object.assign(f.host, { sourceModel, checkModel })
+  f.host.instructions = () => Effect.sync(() => {
+    dispatching = true
+    return "Check grammar."
+  })
+  f.host.session = id => session(id).pipe(Effect.tap(() => Effect.sync(() => {
+    if (dispatching) available = []
+  })))
+  const teacher = yield* f.start()
+  yield* teacher.admit(admission(1))
+  yield* settled(teacher)
+  assert.equal(f.calls.length, 0)
+  assert.match((yield* teacher.status("one")).error!, /model or variant is unavailable/)
+})
+
 for (const disabled of ["model", "variant"]) {
   serverTest(`a frozen inherited ${disabled} disabled during the queue wait cannot receive prose`, function* (f) {
-    let available = [{ ...model, variants: [{ id: "low" }] }]
+    let available = [availableModel]
     const { sourceModel, checkModel } = adapter({ model: { list: () => Effect.succeed({ data: available }) } })
     Object.assign(f.host, { sourceModel, checkModel })
     const teacher = yield* f.start({ concurrency: 1 })
@@ -110,7 +171,7 @@ for (const disabled of ["model", "variant"]) {
     yield* teacher.admit(admission(2, "two"))
     assert.equal((yield* teacher.status("two")).pending, 1)
 
-    available = disabled === "model" ? [] : [{ ...model, variants: [] }]
+    available = disabled === "model" ? [] : [{ ...availableModel, variants: [] }]
     yield* Deferred.succeed(running.result, clean)
     yield* settled(teacher, "two")
     assert.equal(f.calls.length, 1)

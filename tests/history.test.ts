@@ -62,7 +62,7 @@ test("empty histories do not allocate session entries; cursors belong to one liv
 })
 
 test("reloaded plugin modules share history and reservations only within the same host", async () => {
-  const app = { name: "opencode", version: "2.5.1", channel: "stable" }
+  const app = { name: "opencode", channel: "stable" }
   const { sessions, queues } = serverState(app)
   const first = new History(sessions)
   first.add(comment("c"), 1)

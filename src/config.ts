@@ -1,3 +1,4 @@
+import { Model } from "@opencode/plugin/effect"
 import { z } from "zod"
 import type { ModelRef } from "./contracts.ts"
 
@@ -33,10 +34,7 @@ export function parseOptions(raw: unknown): Options {
   }
   const { enabledByDefault, model, variant } = result.data
   const options: Options = { enabledByDefault }
-  if (model) {
-    const separator = model.indexOf("/")
-    options.model = { providerID: model.slice(0, separator), id: model.slice(separator + 1) }
-  }
+  if (model) options.model = Model.Ref.parse(model)
   if (variant) options.variant = variant
   return options
 }

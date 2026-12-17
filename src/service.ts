@@ -242,6 +242,8 @@ export const createTeacher = Effect.fnUntraced(function* (
       if (!active || !options || observationError || !sameLocation(host, admission)) return Effect.void
       return jobs.admit(admission, options, claim(admission.sessionID).owner)
     }),
+    cancelInbox: (sessionID: string, inboxID: string, order: number) => Effect.suspend(() =>
+      active ? interrupt(jobs.cancel(sessionID, { inboxID, order })) : Effect.void),
     deleted,
     moved,
     stop,

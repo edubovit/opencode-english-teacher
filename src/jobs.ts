@@ -28,15 +28,18 @@ interface JobContext extends JobLimits {
   changed: (id: string) => Effect.Effect<void>
 }
 
-interface Job {
+interface Work {
   admission: Admission
+  valid: boolean
+  fiber?: Fiber.Fiber<void>
+}
+
+interface Job extends Work {
   options: Options
   owner: Effect.Effect<SessionSnapshot, unknown>
   decision: ReturnType<Store["reserveSession"]>
   deadline: number
-  valid: boolean
   phase: "checking" | "pending" | "settled"
-  fiber?: Fiber.Fiber<void>
 }
 
 function failureMessage(error: unknown) {
@@ -51,7 +54,7 @@ export function createJobs(context: JobContext) {
   const { concurrency = CONCURRENCY, queued = MAX_QUEUED } = context
   const permits = Semaphore.makeUnsafe(concurrency)
   const jobs = new Set<Job>()
-  const reporting = new Set<string>()
+  const reporting = new Map<string, Work>()
   const seen = new Map<string, Set<string>>()
   const outcomes = new Map<string, { order: number; message: string | null }>()
 
@@ -60,10 +63,12 @@ export function createJobs(context: JobContext) {
     if ((outcomes.get(sessionID)?.order ?? -1) <= order) outcomes.set(sessionID, { order, message })
   }
 
-  function cancel(sessionID?: string) {
+  function cancel(sessionID?: string, item?: Pick<Admission, "inboxID" | "order">) {
     const fibers: Fiber.Fiber<unknown, unknown>[] = []
-    for (const job of jobs) {
-      if (sessionID !== undefined && job.admission.sessionID !== sessionID) continue
+    for (const job of [...jobs, ...reporting.values()]) {
+      if (!job.valid || (sessionID !== undefined && job.admission.sessionID !== sessionID)) continue
+      // The same inbox ID can be enqueued again after cancellation.
+      if (item && (job.admission.inboxID !== item.inboxID || job.admission.order >= item.order)) continue
       job.valid = false
       if (job.fiber) fibers.push(job.fiber)
     }
@@ -96,9 +101,10 @@ export function createJobs(context: JobContext) {
 
   const dispatch = Effect.fnUntraced(function* (job: Job, text: string, model: ModelRef, instructions: string) {
     if (!(yield* enabled(job))) return
-    yield* host.checkModel(model)
     const owner = yield* job.owner
     if (!live(job) || !isEligible(owner)) return
+    yield* host.checkModel(model)
+    if (!live(job)) return
     // Start the request under the opt-out lock, but release it before waiting.
     return yield* host.generate(makePrompt(text, instructions), model).pipe(Effect.forkChild({ startImmediately: true }))
   })
@@ -177,10 +183,12 @@ export function createJobs(context: JobContext) {
       // One outstanding limit report per session. A held lookup must not
       // block observation of later messages in other sessions.
       if (reporting.has(sessionID)) return
-      reporting.add(sessionID)
-      const report = yield* store.serialized(sessionID, Effect.gen(function* () {
+      const report: Work = { admission, valid: true }
+      reporting.set(sessionID, report)
+      report.fiber = yield* store.serialized(sessionID, Effect.gen(function* () {
         if (!isEligible(yield* owner)) return
         if (!((yield* store.state(sessionID)).enabled ?? options.enabledByDefault)) return
+        if (!report.valid) return
         record(admission, oversized
           ? `English analysis skipped: the message exceeds ${MAX_INPUT.toLocaleString("en-US")} characters.`
           : "English analysis queue is full. This message was not checked.")
@@ -190,7 +198,7 @@ export function createJobs(context: JobContext) {
         Effect.catchCause(() => Effect.void),
         Effect.forkIn(scope, { startImmediately: true, uninterruptible: false }),
       )
-      report.addObserver(() => reporting.delete(sessionID))
+      report.fiber.addObserver(() => reporting.delete(sessionID))
       return
     }
     const job: Job = {

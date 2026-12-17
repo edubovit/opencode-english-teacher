@@ -49,11 +49,12 @@ export function memoryStorage() {
 }
 
 export const model = { providerID: "test", id: "teacher", variant: "low" }
+export const availableModel = { ...model, variants: [{ id: "low" }], capabilities: { input: ["text"], output: ["text"] } }
 export const corrected = JSON.stringify({ corrections: [{ original: "gives advices", replacement: "gives advice" }] })
 export const clean = JSON.stringify({ corrections: [] })
 
 export function admission(order = 1, sessionID = "one", text = "This gives advices."): Admission {
-  return { sessionID, id: `message-${order}`, order, sourceTime: order * 1000, text, directory: "project" }
+  return { sessionID, id: `message-${order}`, inboxID: `inbox-${order}`, order, sourceTime: order * 1000, text, directory: "project" }
 }
 
 export function fakeHost() {

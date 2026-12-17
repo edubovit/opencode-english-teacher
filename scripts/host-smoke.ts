@@ -9,12 +9,12 @@ import { correction, sessionSteps, sourceModel, unavailable, type SessionSteps }
 
 function parseArgs(args: string[]) {
   assert.ok(args.every(arg => ["--pack", "--tui"].includes(arg) || arg.startsWith("--upgrade-from=") || !arg.startsWith("--")),
-    "Usage: host-smoke.ts [--pack] [--tui] [--upgrade-from=old030Directory] [pluginDirectory]")
+    "Usage: host-smoke.ts [--pack] [--tui] [--upgrade-from=oldPluginDirectory] [pluginDirectory]")
   const paths = args.filter(arg => !arg.startsWith("--"))
   assert.ok(paths.length <= 1, "Only one plugin directory may be supplied")
   const upgradeArg = args.find(arg => arg.startsWith("--upgrade-from="))
   const upgradeFrom = upgradeArg?.slice("--upgrade-from=".length)
-  assert.ok(upgradeArg === undefined || upgradeFrom, "Supply the old 0.3.0 plugin directory")
+  assert.ok(upgradeArg === undefined || upgradeFrom, "Supply the old plugin directory")
   return { plugin: paths[0], pack: args.includes("--pack"), tui: args.includes("--tui"), upgradeFrom }
 }
 
@@ -27,6 +27,8 @@ async function run(test: HostFixture, options: ReturnType<typeof parseArgs>) {
   await verifySilentResults(steps, root, first)
   await verifyPromptFile(steps, root)
   await verifyExclusions(steps, root)
+  await verifyOrigins(steps)
+  await verifyInboxCancellation(steps)
 
   const { busy, cursor, olderID } = await verifyQueuedAdmissions(steps, root)
   await verifyDisable(steps, root)
@@ -52,7 +54,7 @@ async function run(test: HostFixture, options: ReturnType<typeof parseArgs>) {
 
 async function verifyUpgrade(steps: SessionSteps) {
   const { test, create, toggle, analyze, view, list, assertSetting, assertSilent } = steps
-  test.stage("upgrade from production 0.3.0 using the same private database")
+  test.stage(`upgrade from production ${test.previousVersion} using the same private database`)
   const enabled = await create("old explicit on")
   const disabled = await create("old explicit off")
   const implicit = await create("old implicit default")
@@ -65,7 +67,8 @@ async function verifyUpgrade(steps: SessionSteps) {
   await analyze(implicit, "The old fern example gives advices.", legacyCorrection)
   const { items, next } = await list(enabled, { limit: 1 })
   assert.ok(next)
-  assert.ok(test.teacherRecords().some(row => String(row.value).includes("LEGACY_CORRECTION_ONLY_SENTINEL")), "Old production plugin did not write the legacy fixture")
+  assert.equal(test.teacherRecords().some(row => String(row.value).includes("LEGACY_CORRECTION_ONLY_SENTINEL")),
+    test.previousVersion === "0.3.0", "Unexpected persistence behavior in the previous release")
   await assertSilent(async () => {
     await test.upgrade()
     for (const id of [enabled, disabled, implicit]) await steps.emptyHistory(id)
@@ -79,7 +82,7 @@ async function verifyUpgrade(steps: SessionSteps) {
   await assertSilent(() => steps.prompt(disabled, "The still disabled old lilac example gives advices."))
   await analyze(enabled, "The upgraded chestnut example gives advices.")
   assert.equal((await view(enabled, items[0].id)).comment!.id, (await view(enabled)).comment!.id)
-  test.checks.push("real 0.3.0 records removed from logical plugin KV without restoring comments or cursor; explicit true/false settings and implicit default work after upgrade; no teacher replay, new admission produces the first current comment")
+  test.checks.push(`upgrade from ${test.previousVersion} retains switches and clears old comments and cursors; no replay, next admission produces the first current comment`)
 }
 
 async function verifySettings({ test, create, status, assertSetting, toggle, pluginKV, prompt, assertSilent }: SessionSteps) {
@@ -114,12 +117,17 @@ async function verifyIsolation({ test, analyze, view, pluginKV }: SessionSteps, 
       'See ![hidden illustration\n`filename`\nprivate caption](report.png) below.',
       "  [ERROR] private diagnostic",
       "- `sample`\n    ~~~text\n    private list code\n    ~~~",
+      "",
+      '{"note":"private JSON sample"}',
+      "",
+      "Contact author@example.invalid today.",
     ].join("\n"),
     files: [{ uri: png, name: "ATTACHMENT_SENTINEL.png", description: "ATTACHMENT_SENTINEL description" }],
   })
   const excluded = [
     "secret code phrase", "private reference title", "private image description", "private title",
     "private multiline title", "hidden illustration", "private caption", "private diagnostic", "private list code",
+    "private JSON sample", "author@example.invalid",
   ]
   const teacherText = JSON.stringify(firstWire.wire)
   assert.ok(teacherText.includes("Read these [omitted] notes today."), "Teacher lost authored link text")
@@ -143,16 +151,24 @@ async function verifyIsolation({ test, analyze, view, pluginKV }: SessionSteps, 
   return first
 }
 
-async function verifySilentResults({ test, analyze, view, list }: SessionSteps, root: string, first: Comment) {
+async function verifySilentResults({ test, analyze, view, list, status, prompt }: SessionSteps, root: string, first: Comment) {
   test.stage("clean and malformed results remain out of commented history")
   const notices = test.corrected.length
   await analyze(root, "The clean birch example is already correct.", [])
   assert.equal(test.corrected.length, notices)
   assert.equal((await view(root)).comment?.id, first.id)
   await analyze(root, "The malformed cedar example gives advices.", "not a supported JSON result")
+  const marker = "The rejected acacia example gives advices."
+  test.rejectAuthentication(marker)
+  await prompt(root, marker)
+  await test.until(async () => test.teachers().some(r => JSON.stringify(r.wire).includes(marker)) &&
+    (await status(root)).pending === 0, "provider rejection handled")
+  const error = (await status(root)).error
+  assert.match(error ?? "", /authenticate/)
+  assert.doesNotMatch(error!, /PRIVATE_PROVIDER_DIAGNOSTIC/)
   assert.equal(test.corrected.length, notices)
   assert.equal((await list(root)).total, 1)
-  test.checks.push("empty response is silent; malformed result exposes error without retry, notification or history row; coding prompt succeeds")
+  test.checks.push("clean, malformed and HTTP 401 results are silent; a sanitized authentication error reaches the view and coding succeeds")
 }
 
 async function verifyPromptFile({ test, analyze, prompt, status, assertSilent }: SessionSteps, root: string) {
@@ -194,7 +210,7 @@ async function verifyExclusions({ test, create, status, prompt, waitForCoding, t
   await assertSilent(() => prompt(root, "The synthetic goal kickoff gives advices.", { metadata: { source: "goal", goalID: "fixture" } }))
   await assertSilent(() => prompt(root, "Daily memory maintenance. Nobody is watching; don't ask questions.\n\nSynthetic transcript with English prose."))
 
-  // OpenCode 2.5.1's home-memory plugin marks the session, not the queued prompt.
+  // The home-memory plugin marks the session, not the queued prompt.
   const maintenance = await test.client.session.create({
     title: "Memory maintenance", location: { directory: test.workspace }, metadata: { homeMemoryMaintenance: true },
   })
@@ -219,7 +235,60 @@ async function verifyExclusions({ test, create, status, prompt, waitForCoding, t
   const fork = await test.client.session.fork({ sessionID: root })
   assert.equal((await status(fork.id)).count, 0)
   await assertSilent(() => status(fork.id))
-  test.checks.push("child, synthetic, code-only, non-English and attachment-only admissions skip analysis; tagged automation/goal, native /review, legacy and 2.5.1 home-memory prompts are silent; fork has no inherited history or backfill")
+  test.checks.push("child, synthetic, code-only, non-English and attachment-only admissions skip analysis; tagged automation/goal, native /review and home-memory prompts are silent; fork has no inherited history or backfill")
+}
+
+async function verifyOrigins({ test, create, prompt, assertSilent, analyze, emptyHistory }: SessionSteps) {
+  test.stage("2.6.0 cross-session prompts and ordinary user input")
+  const target = await create("message recipient")
+  const sender = await create("message sender")
+  const child = await create("child sender", target)
+  for (const [sessionID, delivery, label] of [
+    [sender, "queue", "another root"], [target, "steer", "self"], [child, "steer", "child"],
+  ] as const) {
+    const text = `The message from ${label} gives advices.`
+    await assertSilent(() => prompt(target, text, { delivery, metadata: { sessionOrigin: { sessionID } } }))
+    const coding = test.requests.filter(r => r.sessionID === target).at(-1)
+    assert.ok(coding && JSON.stringify(coding.wire.messages).includes(text), "Origin-marked prompt did not reach coding")
+  }
+  await emptyHistory(target)
+  await analyze(target, "The message from self gives advices.")
+  test.checks.push("sessionOrigin prompts from another root, the same session and a child reach coding only; identical user prose is checked")
+
+  const displayText = "Please check @draft. The desktop example gives advices."
+  const request = await analyze(target, "The desktop example gives advices.", [correction], {
+    text: `> Private quote.\n\n${displayText}\nAttached file (@draft): \`/fixture/private.txt\`\nThe user referenced the private page.`,
+    metadata: {
+      displayText,
+      comments: [
+        { type: "quote", text: "Private quote." },
+        { type: "note", origin: "browser", label: "Private", subject: "the private page", comment: "" },
+      ],
+      attachments: [{ name: "private.txt", path: "/fixture/private.txt", mentions: [{ start: 13, end: 19, text: "@draft" }] }],
+    },
+  })
+  assert.doesNotMatch(JSON.stringify(request.wire), /private (quote|page)|private\.txt|@draft|Attached file/i)
+  assert.match(JSON.stringify(request.wire), /Please check \[omitted\]/)
+  test.checks.push("Desktop-shaped prompt retains authored prose and excludes quotes, paths, attachment mentions and browser context")
+}
+
+async function verifyInboxCancellation({ test, create, status, analyze, list }: SessionSteps) {
+  test.stage("cancel a queued prompt and reuse its inbox ID")
+  const sessionID = await create("cancelled queue")
+  const text = "The cancelled beech example gives advices."
+  test.reply(text, [correction], true)
+  const item = await test.client.session.prompt({ sessionID, text, delivery: "queue", resume: false })
+  const held = await test.until(() => test.held(text), "teacher started for queued input")
+  await test.client.session.inbox.cancel({ sessionID, inboxID: item.id })
+  await test.until(() => held.closed, "native inbox cancellation closes only the corresponding teacher request")
+  test.release(text)
+  assert.equal((await status(sessionID)).pending, 0)
+  await analyze(sessionID, "The resubmitted larch example gives advices.", [correction], { id: item.id })
+  const history = await list(sessionID)
+  assert.equal(history.total, 1)
+  assert.match(history.items[0].preview, /resubmitted larch/)
+  assert.equal(test.corrected.filter(event => event.data.sessionID === sessionID).length, 1)
+  test.checks.push("inbox cancellation interrupts the held request; a new submission with the same inbox ID gets one correction")
 }
 
 async function verifyQueuedAdmissions({ test, create, status, waitForCoding, view, list }: SessionSteps, root: string) {
@@ -303,7 +372,7 @@ async function verifyTeacherModel({ analyze, view }: SessionSteps, sessionID: st
   const { wire } = await analyze(sessionID, marker)
   assert.deepEqual((await view(sessionID)).comment!.model, expected)
   assert.equal(wire.model, expected.id)
-  assert.equal(wire.reasoning_effort, expected.variant)
+  assert.equal(wire.reasoning?.effort ?? wire.reasoning_effort, expected.variant)
   return wire
 }
 
@@ -370,6 +439,7 @@ async function verifyModelOverrides(steps: SessionSteps, history: RetainedHistor
     ["model", { model: `${providerID}/teacher` }, { providerID, id: "teacher" }],
     ["variant", { variant: "low" }, { ...sourceModel, variant: "low" }],
     ["both", { model: `${providerID}/teacher`, variant: "low" }, { providerID, id: "teacher", variant: "low" }],
+    ["responses", { model: `${providerID}/responses`, variant: "low" }, { providerID, id: "responses", variant: "low" }],
   ] as const) {
     await test.writeOptions({ enabledByDefault: false, ...options })
     await afterReload(async () => !(await status(other)).enabled, "watched default change")
@@ -406,7 +476,7 @@ async function verifyModelOverrides(steps: SessionSteps, history: RetainedHistor
   await test.writeOptions({})
   await afterReload(async () => (await status(other)).enabled && !(await status(disabled)).error && !(await status(root)).error, "configuration recovery")
   await assertRetained(steps, history)
-  test.checks.push("four model/variant combinations verified on wire and in comments; same server PID across watched reloads retains comments, counts, cursor and overrides; invalid options suspend generation; unavailable variant and disabled model fail without fallback")
+  test.checks.push("Chat Completions and Responses model/variant selections verified on wire and in comments; same server PID across watched reloads retains comments, counts, cursor and overrides; invalid options suspend generation; unavailable variant and disabled model fail without fallback")
 }
 
 async function verifyLocationReload(steps: SessionSteps, history: RetainedHistory) {
@@ -464,7 +534,7 @@ async function verifyRestart(
   for (const id of [root, busy, other, ...test.corrected.map(event => event.data.sessionID).filter(id => id !== deleted)]) assert.ok(allSessions.includes(id))
   const callsBefore = test.teachers().length
   const eventsBefore = test.corrected.length
-  await test.restart()
+  await test.restart(root)
   assert.notEqual((await test.client.server.info()).pid, serverPID)
   await assertSetting(root, { enabled: false, overridden: true })
   await assertSetting(busy, { enabled: true, overridden: true })
@@ -481,6 +551,7 @@ async function verifyRestart(
   assert.equal(test.teachers().length, callsBefore)
   assert.equal(test.corrected.length, eventsBefore)
   await assertSilent(() => steps.prompt(root, "The still disabled pine example gives advices."))
+  test.checks.push("a disabled session stays off after a malformed primary switch reads as missing on a fresh 2.6.0 server")
   await assertSilent(() => toggle(root, true))
   await analyze(root, "The fresh poplar example gives advices.")
   await analyze(busy, "The fresh pinecone example gives advices.")
@@ -545,9 +616,15 @@ async function verifyFinalState(test: HostFixture, allSessions: string[]) {
     assert.deepEqual(Object.keys(setting).sort(), ["enabled", "sessionID"])
     assert.equal(typeof setting.enabled, "boolean")
     assert.ok(allSessions.includes(setting.sessionID))
-    assert.ok(String(row.key).endsWith(`:v2/settings/${encodeURIComponent(setting.sessionID)}`))
+    const suffix = `:v2/settings/${encodeURIComponent(setting.sessionID)}`
+    if (String(row.key).endsWith(`${suffix}/off`)) {
+      assert.equal(setting.enabled, false)
+      assert.ok(rows.some(entry => String(entry.key).endsWith(suffix) && JSON.parse(String(entry.value)).enabled === false))
+    } else {
+      assert.ok(String(row.key).endsWith(suffix))
+    }
   }
-  test.checks.push(`after new comments, only ${rows.length} explicit on/off settings remain in the private plugin KV namespace`)
+  test.checks.push("only explicit switch records and opt-out markers remain in the private plugin KV namespace")
   assert.deepEqual(await test.client.credential.list(), [])
 }
 

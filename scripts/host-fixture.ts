@@ -4,21 +4,43 @@ import { createHash, randomUUID } from "node:crypto"
 import { once } from "node:events"
 import { access, mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:fs/promises"
 import { createRequire } from "node:module"
-import { tmpdir } from "node:os"
-import { dirname, join, resolve, sep } from "node:path"
+import { tmpdir, userInfo } from "node:os"
+import { dirname, join, parse, resolve, sep } from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { setTimeout as delay } from "node:timers/promises"
 import { fileURLToPath, pathToFileURL } from "node:url"
 import { OpenCode, type OpenCodeClient, type RpcEventPayload } from "@opencode/client"
+import manifest from "../package.json" with { type: "json" }
 import { EnglishTeacher } from "../src/rpc.ts"
 import { PLUGIN_ID } from "../src/contracts.ts"
 import { headerEvidence, providerID, syntheticProvider } from "./host-provider.ts"
 
 export { providerID, type Captured, type Wire } from "./host-provider.ts"
 export const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..")
-const hostVersion = "2.5.1"
+const hostVersion = manifest.devDependencies["@opencode/client"]
 export const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
 export type CorrectedEvent = RpcEventPayload<typeof EnglishTeacher, "corrected">
+
+// 2.6.0 reads managed configuration independently of HOME and ProgramData.
+// Check for its presence only; never load it into the synthetic host.
+async function checkSystemConfig() {
+  const paths = ["/etc/opencode"]
+  if (process.platform === "win32") {
+    const windows = process.env.SystemRoot
+    assert.ok(windows)
+    paths[0] = join(parse(windows).root, "ProgramData", "opencode")
+    const policy = spawnSync(join(windows, "System32", "reg.exe"),
+      ["query", "HKLM\\SOFTWARE\\Policies\\opencode", "/v", "Config", "/reg:64"], { stdio: "ignore", windowsHide: true })
+    assert.equal(policy.status, 1, "Cannot rule out managed OpenCode policy. Use an isolated test machine.")
+  } else if (process.platform === "darwin") {
+    paths[0] = "/Library/Application Support/opencode"
+    const plist = "ai.opencode.managed.plist"
+    paths.push(join("/Library/Managed Preferences", plist), join("/Library/Managed Preferences", userInfo().username, plist))
+  }
+  for (const path of paths) {
+    await assert.rejects(access(path), { code: "ENOENT" }, "System OpenCode configuration may be present. Use an isolated test machine.")
+  }
+}
 
 export async function within<T>(task: Promise<T>, timeout: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined
@@ -96,10 +118,21 @@ async function installPacked(source: string, root: string, workspace: string, en
   const candidate = join(install, "node_modules", PLUGIN_ID)
   await access(join(candidate, "server.ts"))
   await access(join(candidate, "tui.ts"))
+  const lock = JSON.parse(await readFile(join(install, "package-lock.json"), "utf8"))
+  assert.deepEqual(Object.keys(lock.packages).filter(Boolean).sort(), [`node_modules/${PLUGIN_ID}`, "node_modules/zod"],
+    "Installing the plugin should not duplicate host runtimes or pull in the development SDK")
+  const tsc = join(dirname(createRequire(import.meta.url).resolve("typescript/package.json")), "bin", "tsc")
+  const check = spawnSync(process.execPath, [tsc, "--ignoreConfig", "--noEmit", "--strict", "--skipLibCheck",
+    "--allowImportingTsExtensions", "--module", "esnext", "--moduleResolution", "bundler", "--target", "es2023",
+    join(candidate, "src", "rpc.ts")], { cwd: install, env, encoding: "utf8", timeout: 30_000, windowsHide: true })
+  log(check.stdout + check.stderr)
+  if (check.error) throw check.error
+  assert.equal(check.status, 0, "Standalone RPC contract cannot typecheck without the host SDK")
   return candidate
 }
 
 export async function fixture(options: { plugin?: string; pack?: boolean; upgradeFrom?: string } = {}) {
+  await checkSystemConfig()
   const executable = process.env.OPENCODE_BIN ?? (process.platform === "win32"
     ? join(dirname(process.execPath), "node_modules", "@opencode", "cli", "bin", "opencode.exe") : "opencode")
   assert.ok(!/\.(cmd|ps1)$/i.test(executable), "OPENCODE_BIN must name the native executable, not an npm shim")
@@ -131,7 +164,8 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
   const source = resolve(options.plugin ?? repository)
   let sourceFingerprint: string | undefined
   const legacy = options.upgradeFrom && resolve(options.upgradeFrom)
-  const servers: { pid: number; plugin: string }[] = []
+  let previousVersion: "0.3.0" | "0.5.0" | undefined
+  const servers: { pid: number; plugin: string; version: string }[] = []
   let plugin = source
   let candidate = source
   const namespace = `plugin:${Array.from(PLUGIN_ID, char => char.charCodeAt(0).toString(16).padStart(4, "0")).join("")}:`
@@ -244,10 +278,10 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
     await until(() => connected, "private event subscription")
   }
 
-  async function start() {
+  async function start(binary = executable, expectedVersion = hostVersion) {
     hostURL = ""
     let output = ""
-    host = spawn(executable, ["serve", "--hostname", "127.0.0.1", "--port", "0"], { cwd: workspace, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+    host = spawn(binary, ["serve", "--hostname", "127.0.0.1", "--port", "0"], { cwd: workspace, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
     host.on("error", fail)
     for (const stream of [host.stdout, host.stderr]) stream!.on("data", chunk => {
       output = (output + chunk).slice(-256_000)
@@ -258,10 +292,10 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
       signal: AbortSignal.any([deadline, ...(init?.signal ? [init.signal] : []), AbortSignal.timeout(30_000)]) })
     client = OpenCode.make({ baseUrl: hostURL, headers: { authorization }, fetch: boundedFetch })
     const info = await client.server.info()
-    assert.equal(info.version, hostVersion)
+    assert.equal(info.version, expectedVersion)
     assert.equal(info.pid, host.pid, "Connected to a host we do not own")
     assert.ok(resolve(info.paths.tmp).startsWith(root + sep), "Host temp directory is not isolated")
-    servers.push({ pid: info.pid, plugin })
+    servers.push({ pid: info.pid, plugin, version: info.version })
     await subscribe()
     await loaded()
   }
@@ -286,7 +320,8 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
     await until(async () => {
       const models = (await client.model.list({ location: { directory } })).data
       if (!models.length) return false
-      assert.deepEqual(models.map(model => `${model.providerID}/${model.id}`).sort(), [`${providerID}/source`, `${providerID}/teacher`], "Unexpected provider model inventory")
+      assert.deepEqual(models.map(model => `${model.providerID}/${model.id}`).sort(),
+        ["responses", "source", "teacher"].map(id => `${providerID}/${id}`), "Unexpected provider model inventory")
       return true
     }, "fixture model inventory")
     assert.deepEqual(await client.credential.list(), [], "Private host discovered credentials")
@@ -309,7 +344,8 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
     if (legacy) {
       const { name, version } = JSON.parse(await readFile(join(legacy, "package.json"), "utf8"))
       assert.equal(name, PLUGIN_ID)
-      assert.equal(version, "0.3.0", "The upgrade fixture must be the old production plugin")
+      assert.ok(version === "0.3.0" || version === "0.5.0", "Supply the built 0.3.0 or 0.5.0 plugin")
+      previousVersion = version
       assert.notEqual(legacy, source)
     }
     plugin = legacy ?? candidate
@@ -329,7 +365,11 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
     await writeFile(join(workspace, "AGENTS.md"), "Synthetic repository instructions. REPOSITORY_INSTRUCTIONS_SENTINEL.\n")
     await writeOptions({})
     stage = "private host startup"
-    await start()
+    const previous = legacy && process.env.OPENCODE_PREVIOUS_BIN
+    if (previous) {
+      assert.ok(!/\.(cmd|ps1)$/i.test(previous), "OPENCODE_PREVIOUS_BIN must point to a native executable")
+      await start(previous, previousVersion === "0.5.0" ? "2.5.1" : "2.4.3")
+    } else await start()
   } catch (error) {
     let message = `Fixture setup failed: ${String(error)}; sanitized artifacts: ${root}`
     try { await close(false, error) }
@@ -339,7 +379,7 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
 
   return {
     ...provider.controls,
-    root, workspace, executable, env, corrected, checks, until, quiet, loaded, writeOptions, sanitize, save, close, teacherRecords,
+    root, workspace, executable, env, previousVersion, corrected, checks, until, quiet, loaded, writeOptions, sanitize, save, close, teacherRecords,
     get locationShutdowns() { return locationShutdowns },
     get client() { return client }, get url() { return hostURL }, get rpc() { return client.rpc(EnglishTeacher) },
     get rpcOptions() { return { location: { directory: workspace }, signal: AbortSignal.any([deadline, AbortSignal.timeout(15_000)]) } },
@@ -351,7 +391,19 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
       await writeOptions({})
       await start()
     },
-    async restart() { await stop(); await start() },
+    async restart(disabledSession: string) {
+      await stop()
+      // Only mutate the disposable fixture database, while its server is stopped.
+      // 2.6.0 returns undefined for malformed JSON just as for an absent key.
+      const key = `${namespace}v2/settings/${encodeURIComponent(disabledSession)}`
+      const db = new DatabaseSync(join(root, "data", "smoke.db"), { timeout: 5000 })
+      try {
+        const row = db.prepare("SELECT value FROM kv WHERE key = ?").get(key)
+        assert.deepEqual(JSON.parse(String(row?.value)), { sessionID: disabledSession, enabled: false })
+        assert.equal(db.prepare("UPDATE kv SET value = ? WHERE key = ?").run("{", key).changes, 1)
+      } finally { db.close() }
+      await start()
+    },
   }
 }
 

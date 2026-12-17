@@ -1,11 +1,11 @@
-import { Rpc } from "@opencode/plugin/rpc"
 import { z } from "zod"
 import { ListSchema, RequestID, RPC_ID, StatusSchema, ViewSchema } from "./contracts.ts"
 
 const sessionID = RequestID
 const errors = { unavailable: z.null() }
 
-export const EnglishTeacher = Rpc.define({
+// External RPC clients can import the contract without loading the host SDK.
+export const EnglishTeacher = {
   id: RPC_ID,
   methods: {
     status: {
@@ -43,4 +43,4 @@ export const EnglishTeacher = Rpc.define({
       schema: z.object({ sessionID, commentID: z.string().min(1), sessionTitle: z.string() }).strict(),
     },
   },
-})
+} as const

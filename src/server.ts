@@ -1,5 +1,6 @@
 import { Plugin } from "@opencode/plugin/effect"
 import type { RpcCallContext, RpcHandlers, RpcRegistration } from "@opencode/plugin/effect/rpc"
+import { Rpc } from "@opencode/plugin/rpc"
 import { Cause, Effect, Exit, Scope, Stream } from "effect"
 import { admissionFromEvent, sameLocation } from "./admission.ts"
 import { ConfigError, parseOptions } from "./config.ts"
@@ -52,7 +53,8 @@ function observeSessions(ctx: Plugin.Context, teacher: Teacher, workers: Scope.S
   // Only live local step references are available. Never search the transcript.
   const lastModels = new Map<string, ModelRef>()
   return ctx.event.subscribe({ types: [
-    "session.inbox.enqueued", "session.step.started", "session.deleted", "session.moved", "session.revert.committed",
+    "session.inbox.enqueued", "session.inbox.cancelled", "session.step.started",
+    "session.deleted", "session.moved", "session.revert.committed",
   ] }).pipe(
     Stream.runForEach(event => {
       const id = event.data.sessionID
@@ -64,6 +66,11 @@ function observeSessions(ctx: Plugin.Context, teacher: Teacher, workers: Scope.S
           const admission = admissionFromEvent(event, ctx.location)
           return admission ? teacher.admit({ ...admission, previousModel: lastModels.get(id) }) : Effect.void
         }
+        case "session.inbox.cancelled":
+          // The 2.6.0 inbox API can publish cancellation without a location.
+          // Only a matching earlier submission in this activation can be revoked.
+          if (event.location && !sameLocation(ctx.location, event.location)) return Effect.void
+          return teacher.cancelInbox(id, event.data.inboxID, event.durable.seq)
         case "session.moved":
           lastModels.delete(id)
           return teacher.moved(id)
@@ -130,7 +137,7 @@ export default Plugin.define({
       changed: sessionID => rpc.events.emit("changed", { sessionID }),
       corrected: (sessionID, commentID, sessionTitle) => rpc.events.emit("corrected", { sessionID, commentID, sessionTitle }),
     }, store, configuration, { history: new History(sessions) })
-    const rpc: RpcRegistration<Contract> = yield* ctx.rpc.register(EnglishTeacher, handlers(teacher))
+    const rpc: RpcRegistration<Contract> = yield* ctx.rpc.register(Rpc.define(EnglishTeacher), handlers(teacher))
     yield* startWorkers(ctx, teacher, workers)
   }).pipe(Effect.catchCause(cause => Cause.hasInterruptsOnly(cause)
     ? Effect.interrupt

@@ -1,4 +1,5 @@
 import { AnalysisSchema, MAX_PREVIEW, type Correction } from "./contracts.ts"
+import { displayText } from "./display.ts"
 import { omitted, safeText } from "./filter.ts"
 
 export class AnalysisError extends Error {
@@ -9,9 +10,7 @@ export class AnalysisError extends Error {
 }
 
 export function previewText(text: string): string {
-  const preview = safeText(text).replace(/\s+/gu, " ").trim().slice(0, MAX_PREVIEW).replace(/[\ud800-\udbff]$/u, "")
-  // Bun can otherwise retain the entire input behind the short slice in history.
-  return Array.from(preview).join("")
+  return displayText(safeText(text), MAX_PREVIEW)
 }
 
 export const DEFAULT_TEACHER_PROMPT = `You are an English writing teacher, not a coding assistant.
@@ -56,12 +55,13 @@ export function parseCorrections(output: string, text: string): Correction[] {
   const prose = text.split(omitted)
   const seen = new Set<string>()
   for (const { original, replacement, explanation = "" } of result.data.corrections) {
-    if (original === replacement || seen.has(original)) throw new AnalysisError()
+    const shown = displayText(original)
+    if (shown === displayText(replacement) || seen.has(shown) || replacement.includes(omitted)) throw new AnalysisError()
     if (!isProseExcerpt(original, prose)) throw new AnalysisError()
     for (const value of [original, replacement, explanation]) {
-      if (safeText(value) !== value || value.includes("\n\n")) throw new AnalysisError()
+      if (safeText(value) !== value || /[\ud800-\udfff]|\n\s*\n/u.test(value)) throw new AnalysisError()
     }
-    seen.add(original)
+    seen.add(shown)
   }
   return result.data.corrections
 }

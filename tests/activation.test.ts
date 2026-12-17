@@ -11,7 +11,7 @@ import { EnglishTeacher } from "../src/rpc.ts"
 import { createTeacher, type Teacher } from "../src/service.ts"
 import { createStore } from "../src/storage.ts"
 import server from "../server.ts"
-import { admission, clean, corrected, eventually, fakeHost, memoryStorage, model } from "./server-fixtures.ts"
+import { admission, availableModel, clean, corrected, eventually, fakeHost, memoryStorage, model } from "./server-fixtures.ts"
 
 test.before(async () => {
   const base = join(tmpdir(), "opencode")
@@ -34,7 +34,7 @@ const hostEvents = Effect.fnUntraced(function* () {
   }
   let order = 0
   const publish = (type: string, data: object, source: { directory: string; workspaceID?: string } | null = location) => {
-    const item = { type, data, created: Date.now(), location: source ?? undefined, durable: { seq: ++order } }
+    const item = { id: `evt_${++order}`, type, data, created: Date.now(), location: source ?? undefined, durable: { seq: order } }
     return PubSub.publish(bus, item)
   }
   const admit = (id: number) => publish("session.inbox.enqueued", {
@@ -65,7 +65,7 @@ test("the first admission uses the cold default; only prior local steps influenc
       }) },
       agent: { list: () => Effect.succeed({ data: [] }) },
       model: {
-        list: () => Effect.succeed({ data: [fallback, { ...model, variants: [{ id: "low" }] }] }),
+        list: () => Effect.succeed({ data: [{ ...fallback, capabilities: availableModel.capabilities }, availableModel] }),
         default: () => Effect.succeed({ data: { ...fallback, package: "fixture" } }),
       },
       experimental: { generate: { text: (input: { model: ModelRef }) => Effect.gen(function* () {
@@ -96,6 +96,35 @@ test("the first admission uses the cold default; only prior local steps influenc
   })).pipe(Effect.timeout(5_000)))
 })
 
+test("global inbox cancellation interrupts the matching check and permits a fresh enqueue of the same ID", async () => {
+  await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
+    const { location, event, publish, admit } = yield* hostEvents()
+    const started = yield* Deferred.make<void>()
+    const interrupted = yield* Deferred.make<void>()
+    const published = yield* Deferred.make<void>()
+    let attempts = 0
+    yield* server.effect({
+      app: {}, location, event, storage: memoryStorage().storage,
+      session: { get: () => Effect.succeed({ id: "one", location, model }) },
+      model: { list: () => Effect.succeed({ data: [availableModel] }) },
+      rpc: { register: () => Effect.succeed({ events: { emit: (name: string) =>
+        name === "corrected" ? Deferred.succeed(published, undefined) : Effect.void } }) },
+      experimental: { generate: { text: () => Effect.gen(function* () {
+        if (++attempts > 1) return { text: corrected }
+        yield* Deferred.succeed(started, undefined)
+        return yield* Effect.never.pipe(Effect.onInterrupt(() => Deferred.succeed(interrupted, undefined)))
+      }) } },
+    } as unknown as Plugin.Context)
+    yield* admit(1)
+    yield* Deferred.await(started)
+    yield* publish("session.inbox.cancelled", { sessionID: "one", inboxID: "message-1" }, null)
+    yield* Deferred.await(interrupted)
+    yield* admit(1)
+    yield* Deferred.await(published)
+    assert.equal(attempts, 2)
+  })).pipe(Effect.timeout(5_000)))
+})
+
 test("location shutdown revokes a borrowed activation despite slow events and preserves shared history", async () => {
   await Effect.runPromise(Effect.scoped(Effect.gen(function* () {
     const { location, event, publish, admit } = yield* hostEvents()
@@ -112,7 +141,7 @@ test("location shutdown revokes a borrowed activation despite slow events and pr
     const activate = (owner: "old" | "new") => server.effect({
       app, location, event, storage,
       session: { get: () => Effect.succeed({ id: "one", location, model }) },
-      model: { list: () => Effect.succeed({ data: [{ ...model, variants: [{ id: "low" }] }] }) },
+      model: { list: () => Effect.succeed({ data: [availableModel] }) },
       rpc: { register: (_definition: unknown, handlers: RpcHandlers<typeof EnglishTeacher>) => Effect.sync(() => {
         rpc.push(handlers)
         return { events: { emit: (name: string) => {
@@ -192,7 +221,7 @@ async function checkReplacement(duringShutdown: boolean) {
         ? Deferred.succeed(deleting, undefined).pipe(Effect.andThen(Deferred.await(release)), Effect.andThen(storage.get(key)))
         : storage.get(key) },
       session: { get: () => Effect.succeed({ id: "one", location, model }) },
-      model: { list: () => Effect.succeed({ data: [{ ...model, variants: [{ id: "low" }] }] }) },
+      model: { list: () => Effect.succeed({ data: [availableModel] }) },
       rpc: { register: () => Effect.succeed({ events: { emit: () => Effect.void } }) },
       experimental: { generate: { text: () => Effect.gen(function* () {
         calls.push(name)
@@ -266,7 +295,7 @@ test("an oversized message or slow deletion cannot postpone another session's op
           if (sessionID === "one") checked = true
           return { id: sessionID, location, model }
         }) },
-        model: { list: () => Effect.succeed({ data: [{ ...model, variants: [{ id: "low" }] }] }) },
+        model: { list: () => Effect.succeed({ data: [availableModel] }) },
         rpc: { register: (_: unknown, handlers: RpcHandlers<typeof EnglishTeacher>) => Effect.sync(() => {
           rpc = handlers
           return { events: { emit: () => Effect.void } }

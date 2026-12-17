@@ -147,7 +147,7 @@ export async function verifyTui(test: HostFixture, sessionID: string) {
     await terminal.snapshot("slash-latest")
     await verifyNotification(test, terminal)
     assert.equal(test.requests.length, calls + 2, "Unexpected requests in cross-session notification fixture")
-    await verifyPaging(terminal)
+    await verifyPaging(test, sessionID, terminal)
     await verifyScrollingAndTheme(test, terminal)
     await verifyToggleAndList(test, sessionID, terminal)
     await verifyPaletteDraft(test, terminal)
@@ -190,13 +190,30 @@ async function verifyNotification(test: HostFixture, { seen, text, snapshot }: T
   test.checks.push("installed cross-session correction toast identifies its source, contains no correction body, and preserves current teacher selection")
 }
 
-async function verifyPaging({ keys, seen, text }: Terminal) {
+async function verifyPaging(test: HostFixture, sessionID: string, { keys, seen, text, snapshot }: Terminal) {
   await keys(pageUp)
   await seen("2/3 newest first")
   await seen("queued maple")
+
+  // Ctrl+O opens the host's session search. Type each key so "t" exercises the toggle shortcut.
+  await keys("\x0f")
+  await seen("Search sessions and projects")
+  await keys(pageUp)
+  for (const key of "notify") await keys(key)
+  await seen("notify")
+  await seen("Notify fixture")
+  await snapshot("open-menu")
+  await keys(escape)
+  await test.until(async () => !(await text()).includes("notify"), "Escape dismisses the session search")
+  await seen("2/3 newest first")
+  await seen("queued maple")
+  await seen("Analysis on")
+  await sessionSteps(test).assertSetting(sessionID, { enabled: true, overridden: false })
   await keys(pageUp)
   await seen("3/3 newest first")
   await seen("coding hold")
+  test.checks.push("Ctrl+O search owns Page Up and typed t; Escape preserves the selected comment and analysis setting and restores teacher navigation")
+
   await keys(pageUp)
   assert.ok((await text()).includes("3/3 newest first"), "Page Up wrapped at the oldest comment")
   await keys(pageDown)
