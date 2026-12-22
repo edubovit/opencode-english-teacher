@@ -1,13 +1,12 @@
-import type { Context } from "@opencode/plugin/tui/context"
-import type { ScrollBoxRenderable } from "@opentui/core"
-import { useKeyboard, useTerminalDimensions } from "@opentui/solid"
+import type { Context, KeymapCommand, PanelInput } from "@opencode/plugin/tui/context"
+import { MouseButton, type MouseEvent, type ScrollBoxRenderable } from "@opentui/core"
+import { useTerminalDimensions } from "@opentui/solid"
 import { createEffect, createMemo, createSignal, For, onCleanup, onMount, Show } from "solid-js"
 import type { Correction } from "../contracts.ts"
 import { displayText } from "../display.ts"
 import { PAGE_SIZE } from "./client.ts"
 import type { TeacherModel, TeacherState } from "./model.ts"
 
-export const INPUT_MODE = "english-teacher"
 export type TeacherUI = Pick<Context, "theme" | "keymap">
 
 export function sourceTime(time: number) {
@@ -22,8 +21,7 @@ function correctionText({ original, replacement, explanation }: Correction, inde
   return `${number}"${displayText(original)}" → "${displayText(replacement)}"${note}`
 }
 
-function statusText(state?: TeacherState) {
-  if (!state) return "No session"
+function statusText(state: TeacherState) {
   const status = state.view?.status
   if (!status) return state.error ? "Status unavailable" : "Loading…"
   const parts = [!status.eligible ? "Analysis unavailable" : status.enabled ? "Analysis on" : "Analysis off"]
@@ -34,8 +32,7 @@ function statusText(state?: TeacherState) {
   return parts.join(" · ")
 }
 
-function emptyMessage(state?: TeacherState) {
-  if (!state) return "Open a session first."
+function emptyMessage(state: TeacherState) {
   if (state.mode === "list") {
     if (state.listError) return "Comments are unavailable."
     if (!state.page || state.listLoading) return "Loading comments…"
@@ -54,12 +51,12 @@ function listTitle({ page, pageIndex, listStale, listLoading }: TeacherState) {
   return parts.join(" · ")
 }
 
-function navigationHints(state: TeacherState | undefined, compact: boolean) {
-  if (state?.mode === "list") {
+function navigationHints(state: TeacherState, compact: boolean) {
+  if (state.mode === "list") {
     if (!state.page?.items.length) return ""
     return compact ? "↑↓ select  Enter open  PgUp/Dn" : "↑↓ select · Enter open · PgUp older page · PgDn newer page"
   }
-  if (!state?.view?.comment) return ""
+  if (!state.view?.comment) return ""
   if (compact) return "↑↓ · PgUp older · PgDn newer"
   const newer = state.view.position - 1
   return `↑↓ scroll · PgUp older · PgDn newer${newer > 0 ? ` (${newer})` : ""}`
@@ -118,28 +115,36 @@ function HistoryPane(props: { state: TeacherState; theme: TeacherUI["theme"] }) 
   </>
 }
 
-export function Teacher(props: { api: TeacherUI; model?: TeacherModel; title: string; close: () => void }) {
+function once(run: () => void): KeymapCommand["run"] {
+  return (_input, key) => {
+    if (!key?.repeated) run()
+  }
+}
+
+export function Teacher(props: {
+  api: TeacherUI
+  panel: Pick<PanelInput, "width" | "focused" | "close">
+  model: TeacherModel
+  title: string
+}) {
   const model = props.model
-  const [state, setState] = createSignal(model?.state)
+  const [state, setState] = createSignal(model.state)
   const size = useTerminalDimensions()
   let body: ScrollBoxRenderable | undefined
   let savedScroll: { id: string; top: number } | undefined
-  onCleanup(props.api.keymap.mode.push(INPUT_MODE))
-  if (model) {
-    model.subscribe(setState)
-    onCleanup(() => model.dispose())
-    onMount(() => { void model.refresh() })
-  }
+  model.subscribe(setState)
+  onCleanup(() => model.dispose())
+  onMount(() => { void model.refresh() })
+
   const theme = () => props.api.theme
-  const status = () => state()?.view?.status
-  const comment = () => state()?.view?.comment
-  const isList = createMemo(() => state()?.mode === "list")
+  const status = () => state().view?.status
+  const comment = () => state().view?.comment
+  const isList = createMemo(() => state().mode === "list")
   const commentID = createMemo(() => comment()?.id)
-  const error = () => (isList() && state()?.listError) || state()?.error || status()?.error
-  const ownsInput = () => props.api.keymap.mode.current() === INPUT_MODE
+  const error = () => (isList() && state().listError) || state().error || status()?.error
   const short = () => size().height < 14
   const tight = () => size().height < 10
-  const narrow = () => size().width < 40
+  const narrow = () => props.panel.width < 40
   const hints = createMemo(() => navigationHints(state(), narrow() || tight()))
 
   createEffect(() => {
@@ -150,57 +155,63 @@ export function Teacher(props: { api: TeacherUI; model?: TeacherModel; title: st
   function openList() {
     const id = commentID()
     if (!isList() && id && body && !body.isDestroyed) savedScroll = { id, top: body.scrollTop }
-    void model?.openList()
+    void model.openList()
   }
   function refresh() {
-    void model?.refresh()
-    if (isList()) void model?.refreshList()
+    void model.refresh()
+    if (isList()) void model.refreshList()
   }
   function back() {
-    if (isList()) model?.back()
-    else props.close()
+    if (isList()) model.back()
+    else props.panel.close()
   }
   function move(delta: number) {
-    if (isList()) void model?.select(delta)
+    if (isList()) void model.select(delta)
     else if (body && !body.isDestroyed) body.scrollBy(delta)
   }
   function page(direction: "older" | "newer") {
-    if (isList()) void model?.page(direction)
-    else void model?.navigate(direction)
+    if (isList()) void model.page(direction)
+    else void model.navigate(direction)
   }
 
-  const toggle = () => model?.toggle()
-  const actions = new Map<string, () => void>([
-    ["escape", back],
-    ["l", openList],
-    ["t", toggle],
-    ["r", refresh],
-    ["return", () => model?.openSelected()],
-    ["up", () => move(-1)],
-    ["down", () => move(1)],
-    ["pageup", () => page("older")],
-    ["pagedown", () => page("newer")],
-  ])
-  useKeyboard(key => {
-    if (key.defaultPrevented || !ownsInput() || key.ctrl || key.meta || key.option || key.shift || key.super || key.hyper) return
-    const run = actions.get(key.name)
-    if (!run) return
-    key.preventDefault()
-    key.stopPropagation()
-    if (key.repeated && ["escape", "t", "return"].includes(key.name)) return
-    run()
-  })
+  const toggle = () => model.toggle()
+  props.api.keymap.layer(() => ({
+    commands: [
+      { id: "english-teacher.back", bind: "escape", run: once(back) },
+      { id: "english-teacher.list", bind: "l", run: once(openList) },
+      { id: "english-teacher.toggle", bind: "t", run: once(toggle) },
+      { id: "english-teacher.refresh", bind: "r", run: once(refresh) },
+      { id: "english-teacher.select", bind: "return", run: once(() => model.openSelected()) },
+      { id: "english-teacher.up", bind: "up", run: () => move(-1) },
+      { id: "english-teacher.down", bind: "down", run: () => move(1) },
+      { id: "english-teacher.older", bind: "pageup", run: () => page("older") },
+      { id: "english-teacher.newer", bind: "pagedown", run: () => page("newer") },
+    ],
+  }))
 
   function Action(action: { run: () => void; children: string }) {
-    function press() {
-      if (ownsInput()) action.run()
+    let pressed = false
+    function primary(event: MouseEvent) {
+      const { alt, ctrl, shift } = event.modifiers
+      return event.button === MouseButton.LEFT && !alt && !ctrl && !shift && !event.isDragging
+        && props.panel.focused && props.api.keymap.mode.current() === "base"
     }
-    return <text fg={theme().text.action.primary.base} onMouseDown={press}>{action.children}</text>
+    return <text
+      fg={theme().text.action.primary.base}
+      selectable={false}
+      onMouseDown={event => { pressed = primary(event) }}
+      onMouseDrag={() => { pressed = false }}
+      onMouseUp={event => {
+        const click = pressed && primary(event)
+        pressed = false
+        if (click) action.run()
+      }}
+    >{action.children}</text>
   }
 
   function Header() {
-    const hasSession = () => model && !state()?.deleted
-    const gap = () => narrow() ? "  " : " · "
+    const hasSession = () => !state().deleted
+    const Gap = () => <text fg={theme().text.action.primary.base} selectable={false}>{narrow() ? "  " : " · "}</text>
     const title = () => hasSession() && !short() && props.title ? ` · ${displayText(props.title)}` : ""
     return <box id="english-header" flexShrink={0} flexDirection="column">
       <text id="english-title" fg={theme().text.base} height={1} truncate>
@@ -210,11 +221,14 @@ export function Teacher(props: { api: TeacherUI; model?: TeacherModel; title: st
       <box flexDirection="row" height={1}>
         <Action run={back}>{narrow() ? "Esc" : isList() ? "Esc back" : "Esc close"}</Action>
         <Show when={hasSession()}>
-          <Action run={openList}>{`${gap()}l list`}</Action>
+          <Gap />
+          <Action run={openList}>l list</Action>
           <Show when={status()?.eligible}>
-            <Action run={toggle}>{`${gap()}t ${status()?.enabled ? "off" : "on"}`}</Action>
+            <Gap />
+            <Action run={toggle}>{`t ${status()?.enabled ? "off" : "on"}`}</Action>
           </Show>
-          <Action run={refresh}>{`${gap()}r refresh`}</Action>
+          <Gap />
+          <Action run={refresh}>r refresh</Action>
         </Show>
       </box>
     </box>
@@ -222,9 +236,9 @@ export function Teacher(props: { api: TeacherUI; model?: TeacherModel; title: st
 
   function CommentPane() {
     function position() {
-      const view = state()?.view
+      const view = state().view
       if (!view?.comment) return ""
-      const order = size().width >= 60 ? " newest first" : ""
+      const order = props.panel.width >= 60 ? " newest first" : ""
       return `${view.position}/${view.total}${order} · ${sourceTime(view.comment.sourceTime)}`
     }
     return <>

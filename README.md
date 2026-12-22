@@ -12,7 +12,7 @@ By default the teacher focuses on grammar, tense, word choice, and noticeably un
 
 ## Install
 
-Plugin **0.6.0** targets OpenCode **2.6.0**. Use Node.js **24 or newer** with npm to build a checkout. Other OpenCode V2 releases need their own compatibility check.
+Plugin **0.6.1** targets OpenCode **2.6.7**. Use Node.js **24 or newer** with npm to build a checkout. Other OpenCode V2 releases need their own compatibility check.
 
 From the checkout, run:
 
@@ -44,7 +44,9 @@ This selects GPT-6.1 Terra with low reasoning. Remove `options` to follow the se
 
 ## Read and manage comments
 
-The view opens on the newest message **with corrections** in the current session. Newer messages without comments do not replace it. If another correction arrives while you're reading, the selection stays put. Notifications name the source session without showing the correction or switching sessions.
+Open `/english` from a session. The teacher opens full screen in OpenCode's session panel, replacing any visible right-hand panel or terminal. Escape returns you to your draft in chat or shell mode.
+
+The view opens on the newest message **with corrections**. Newer messages without comments do not replace it. If another correction arrives while you're reading, the selection stays put. Notifications name the source session without showing the correction or switching sessions.
 
 | Key | Comment view | Message list |
 | --- | --- | --- |
@@ -69,9 +71,11 @@ All options are optional.
 | `model` | Session model | Use an enabled chat model in `provider/model` format. |
 | `variant` | Session variant when inheriting the model; otherwise the chosen model's default | Override the reasoning variant, even when inheriting the model. |
 
-When the session has no explicit model, the teacher tries the agent's available model, the most recent model it observed running in this session, then OpenCode's default. Without a configured default, OpenCode can use a recent session from another project or an available text model. **Set `model` to pin the provider.** The teacher never searches the transcript. A reload, move, undo, simultaneous model change, or plugin that reroutes the coding assistant can make the choices differ.
+When the session has no explicit model, the teacher tries the agent's available model, the most recent model it observed running in this session, then OpenCode's default. If the agent itself is missing, the check stops. Without a configured default, OpenCode can use a recent session from another project or an available text model. **Set `model` to pin the provider.** The teacher never searches the transcript. A reload, move, undo, simultaneous model change, or plugin that reroutes the coding assistant can make the choices differ.
 
-Invalid options suspend analysis. An unavailable explicit model or variant fails the check. `/english` shows provider errors such as authentication failures or rate limits without displaying the provider's raw response. Providers that need session-specific hooks may not work with OpenCode's experimental stateless generation API.
+Invalid options suspend analysis. An unavailable explicit model or variant fails the check. `/english` shows provider errors such as authentication failures or rate limits without displaying the provider's raw response.
+
+The teacher uses OpenCode's stateless text generation API. It can inherit the Persistent variant while keeping the coding assistant's reminders and deadline out of your feedback. Providers that rely on session-specific routing or authentication, such as GitHub Copilot's **Auto** selection or Google AI Plan, may need a separate teacher model that supports stateless requests.
 
 ## Customize the feedback
 
@@ -85,7 +89,8 @@ The teacher creates the file if missing and reads it before each request. No rel
 
 - Only new user messages observed while enabled. No backfill or replay of interrupted checks.
 - No child sessions, memory maintenance sessions, recognized automations, goal kickoffs, agent prompts marked by OpenCode's cross-session tools, or recognized command templates such as `/review` and `/init`. Other generated messages in root sessions may look like human input.
-- The teacher excludes attachments, conversation history, repository instructions, and tools. For recognized Desktop messages, it checks the typed portion and skips ambiguous attachment or comment context and Rewind reports. The feedback view is available in the terminal.
+- The teacher excludes structured attachments, conversation history, repository instructions, and tools. It strips recognizable text files appended by `opencode run --file` and Mini. For embedded ACP resources it checks only the prose preceding the first recognized resource. Piped stdin can look like typed text.
+- For recognized Desktop messages it checks the typed portion, removing session mentions, file references, quotes and notes. It skips ambiguous context and Rewind reports. The feedback view is available in the terminal.
 - It filters obvious code, logs, JSON blocks, quotes, email addresses, and pasted material and asks the model to check only English prose. These filters are imperfect. Avoid including secrets or sensitive data in messages.
 - Each location allows two concurrent checks and 100 waiting. The two-minute deadline includes time in the queue. Messages over 64,000 UTF-16 code units are skipped rather than truncated. Open `/english` to see limits or failures; a failed check isn't a clean result.
 

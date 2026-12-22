@@ -63,7 +63,7 @@ test("the first admission uses the cold default; only prior local steps influenc
         }
         return { id: "one", location }
       }) },
-      agent: { list: () => Effect.succeed({ data: [] }) },
+      agent: { list: () => Effect.succeed({ data: [{ id: "build" }] }) },
       model: {
         list: () => Effect.succeed({ data: [{ ...fallback, capabilities: availableModel.capabilities }, availableModel] }),
         default: () => Effect.succeed({ data: { ...fallback, package: "fixture" } }),

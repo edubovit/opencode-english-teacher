@@ -1,6 +1,6 @@
 {
   "name": "opencode-english-teacher",
-  "version": "0.6.0",
+  "version": "0.6.1",
   "license": "MIT",
   "description": "Quiet, isolated English feedback for OpenCode V2",
   "type": "module",
@@ -26,8 +26,12 @@
     "zod": "4.6.7"
   },
   "overrides": {
-    "@opencode/util@2.6.0": {
-      "glob": "13.0.7"
+    "@opencode/util@2.6.7": {
+      "glob": "13.0.7",
+      "minimatch": "10.2.6"
+    },
+    "babel-plugin-jsx-dom-expressions@0.40.14": {
+      "parse5": "8.1.1"
     }
   },
   "peerDependencies": {
@@ -46,9 +50,9 @@
   },
   "devDependencies": {
     "@lydell/node-pty": "1.2.0-beta.19",
-    "@opencode/client": "2.6.0",
-    "@opencode/plugin": "2.6.0",
-    "@opencode/theme": "2.6.0",
+    "@opencode/client": "2.6.7",
+    "@opencode/plugin": "2.6.7",
+    "@opencode/theme": "2.6.7",
     "@opentui/core": "0.9.18",
     "@opentui/solid": "0.9.18",
     "@types/node": "24.19.5",
@@ -56,6 +60,6 @@
     "bun": "1.4.4",
     "effect": "4.1.0",
     "solid-js": "1.9.17",
-    "typescript": "7.0.2"
+    "typescript": "7.1.2"
   }
 }

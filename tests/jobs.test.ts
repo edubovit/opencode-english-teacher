@@ -1,6 +1,6 @@
 import assert from "node:assert/strict"
 import test from "node:test"
-import { Deferred, Effect, Exit } from "effect"
+import { Deferred, Effect, Exit, Fiber } from "effect"
 import { TestClock } from "effect/testing"
 import { MAX_INPUT } from "../src/admission.ts"
 import { CONCURRENCY, DEADLINE_MS, MAX_QUEUED } from "../src/jobs.ts"
@@ -36,6 +36,35 @@ serverTest("disabled, ineligible and locally filtered messages do not invalidate
   for (const id of ["one", "two", "child"]) yield* settled(teacher, id)
   assert.deepEqual(f.changes, before)
   assert.deepEqual(f.calls, [])
+})
+
+serverTest("a status read ahead of an excluded message cannot leave a phantom pending check", function* (f) {
+  const teacher = yield* f.start()
+  const hold = f.store.reserveSession("one")
+  const read = yield* Effect.forkChild(teacher.status("one"), { startImmediately: true })
+  yield* teacher.admit(admission(1, "one", "`code only`"))
+  hold.release()
+  assert.equal((yield* Fiber.join(read)).pending, 0)
+  yield* settled(teacher)
+  assert.deepEqual(f.changes, [])
+  assert.deepEqual(f.calls, [])
+})
+
+serverTest("only a newer session sequence can start work after a disabled or clean admission", function* (f) {
+  const teacher = yield* f.start({ enabledByDefault: false })
+  yield* teacher.admit(admission(0))
+  yield* teacher.setEnabled("one", true)
+  yield* f.analyze(teacher, 8, clean)
+  yield* teacher.admit(admission(0))
+  yield* teacher.admit(admission(8))
+  yield* settled(teacher)
+  assert.equal(f.calls.length, 1)
+  yield* teacher.setEnabled("two", true)
+  yield* teacher.admit(admission(0, "two"))
+  yield* eventually(() => f.calls.length === 2)
+  yield* Deferred.succeed(f.calls[1].result, corrected)
+  yield* settled(teacher, "two")
+  assert.equal((yield* teacher.status("two")).count, 1)
 })
 
 serverTest("teacher guidance is loaded per request and file failures never call the provider", function* (f) {

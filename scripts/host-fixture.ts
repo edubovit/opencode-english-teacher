@@ -18,10 +18,11 @@ import { headerEvidence, providerID, syntheticProvider } from "./host-provider.t
 export { providerID, type Captured, type Wire } from "./host-provider.ts"
 export const repository = resolve(dirname(fileURLToPath(import.meta.url)), "..")
 const hostVersion = manifest.devDependencies["@opencode/client"]
+const previousHosts = { "0.3.0": "2.4.3", "0.5.0": "2.5.1", "0.6.0": "2.6.0" }
 export const png = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII="
 export type CorrectedEvent = RpcEventPayload<typeof EnglishTeacher, "corrected">
 
-// 2.6.0 reads managed configuration independently of HOME and ProgramData.
+// OpenCode reads managed configuration independently of HOME and ProgramData.
 // Check for its presence only; never load it into the synthetic host.
 async function checkSystemConfig() {
   const paths = ["/etc/opencode"]
@@ -164,7 +165,7 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
   const source = resolve(options.plugin ?? repository)
   let sourceFingerprint: string | undefined
   const legacy = options.upgradeFrom && resolve(options.upgradeFrom)
-  let previousVersion: "0.3.0" | "0.5.0" | undefined
+  let previousVersion: keyof typeof previousHosts | undefined
   const servers: { pid: number; plugin: string; version: string }[] = []
   let plugin = source
   let candidate = source
@@ -278,10 +279,10 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
     await until(() => connected, "private event subscription")
   }
 
-  async function start(binary = executable, expectedVersion = hostVersion) {
+  async function start(binary = executable, expectedVersion = hostVersion, port = "0") {
     hostURL = ""
     let output = ""
-    host = spawn(binary, ["serve", "--hostname", "127.0.0.1", "--port", "0"], { cwd: workspace, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
+    host = spawn(binary, ["serve", "--hostname", "127.0.0.1", "--port", port], { cwd: workspace, env, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] })
     host.on("error", fail)
     for (const stream of [host.stdout, host.stderr]) stream!.on("data", chunk => {
       output = (output + chunk).slice(-256_000)
@@ -302,7 +303,11 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
 
   let config: Record<string, unknown>
   const writeOptions = async (options: Record<string, unknown>) => {
-    config.plugins = ["-opencode.provider.*", { package: pathToFileURL(plugin).href, options }]
+    config.plugins = [
+      "-opencode.provider.*",
+      ...(plugin === candidate ? ["opencode.provider.openai.persistent-reminders"] : []),
+      { package: pathToFileURL(plugin).href, options },
+    ]
     const next = configPath + ".tmp"
     await writeFile(next, JSON.stringify(config, null, 2))
     await rename(next, configPath)
@@ -344,7 +349,7 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
     if (legacy) {
       const { name, version } = JSON.parse(await readFile(join(legacy, "package.json"), "utf8"))
       assert.equal(name, PLUGIN_ID)
-      assert.ok(version === "0.3.0" || version === "0.5.0", "Supply the built 0.3.0 or 0.5.0 plugin")
+      assert.ok(Object.hasOwn(previousHosts, version), `Supply a built plugin: ${Object.keys(previousHosts).join(", ")}`)
       previousVersion = version
       assert.notEqual(legacy, source)
     }
@@ -366,9 +371,9 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
     await writeOptions({})
     stage = "private host startup"
     const previous = legacy && process.env.OPENCODE_PREVIOUS_BIN
-    if (previous) {
+    if (previous && previousVersion) {
       assert.ok(!/\.(cmd|ps1)$/i.test(previous), "OPENCODE_PREVIOUS_BIN must point to a native executable")
-      await start(previous, previousVersion === "0.5.0" ? "2.5.1" : "2.4.3")
+      await start(previous, previousHosts[previousVersion])
     } else await start()
   } catch (error) {
     let message = `Fixture setup failed: ${String(error)}; sanitized artifacts: ${root}`
@@ -392,9 +397,11 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
       await start()
     },
     async restart(disabledSession: string) {
+      // An already connected --server terminal can rediscover this endpoint.
+      const previousURL = hostURL
       await stop()
       // Only mutate the disposable fixture database, while its server is stopped.
-      // 2.6.0 returns undefined for malformed JSON just as for an absent key.
+      // OpenCode returns undefined for malformed JSON just as for an absent key.
       const key = `${namespace}v2/settings/${encodeURIComponent(disabledSession)}`
       const db = new DatabaseSync(join(root, "data", "smoke.db"), { timeout: 5000 })
       try {
@@ -402,7 +409,8 @@ export async function fixture(options: { plugin?: string; pack?: boolean; upgrad
         assert.deepEqual(JSON.parse(String(row?.value)), { sessionID: disabledSession, enabled: false })
         assert.equal(db.prepare("UPDATE kv SET value = ? WHERE key = ?").run("{", key).changes, 1)
       } finally { db.close() }
-      await start()
+      await start(executable, hostVersion, new URL(previousURL).port)
+      assert.equal(hostURL, previousURL)
     },
   }
 }

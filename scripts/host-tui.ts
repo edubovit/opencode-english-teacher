@@ -150,10 +150,12 @@ export async function verifyTui(test: HostFixture, sessionID: string) {
     await verifyPaging(test, sessionID, terminal)
     await verifyScrollingAndTheme(test, terminal)
     await verifyToggleAndList(test, sessionID, terminal)
-    await verifyPaletteDraft(test, terminal)
+    await verifyPaletteDraft(test, terminal, false)
+    await verifyPaletteDraft(test, terminal, true)
   })
   const noticeCount = test.corrected.length
-  await withTerminal(test, sessionID, "tui-reconnect", async ({ text, keys, seen, snapshot, openTeacher }) => {
+  await withTerminal(test, sessionID, "tui-reconnect", async terminal => {
+    const { text, keys, seen, snapshot, openTeacher, resize } = terminal
     await openTeacher()
     await seen("1/3 newest first")
     await seen('1. "First synthetic phrase')
@@ -162,7 +164,25 @@ export async function verifyTui(test: HostFixture, sessionID: string) {
     await seen("queued maple")
     assert.ok(!(await text()).includes("New comment available."), "Reconnect replayed an old notification")
     await snapshot("older")
+    await resize(150, 36)
+    await chooseTeacher(test, terminal, "wide-palette")
+    await seen("1/3 newest first")
+    await seen("scrolling elm")
+    await snapshot("reopened")
     await keys(escape)
+    await seen(clean)
+    // Start a new draft on Home without creating a session or submitting anything.
+    await keys("\x18")
+    await keys("n")
+    await test.until(async () => !(await text()).includes(clean), "new session draft on Home")
+    const draft = "Synthetic home draft"
+    await keys(draft)
+    await seen(draft)
+    await chooseTeacher(test, terminal, "home-palette")
+    await seen("Open a session first.")
+    await seen(draft)
+    await snapshot("home")
+    await keys("\x15")
   })
   assert.equal((await test.client.server.info()).pid, pid)
   assert.deepEqual(await test.rpc.list({ sessionID }, test.rpcOptions), comments)
@@ -170,8 +190,9 @@ export async function verifyTui(test: HostFixture, sessionID: string) {
   assert.equal(test.requests.length, calls + 2, "Teacher navigation or reconnect submitted an unintended prompt")
   assert.deepEqual(await test.client.session.context({ sessionID }), history, "Teacher input modified coding history")
   assert.deepEqual(await test.client.session.inbox.list({ sessionID }), inbox, "Teacher input modified the inbox")
-  test.checks.push("installed palette action preserves an editable, unsent coding draft across teacher navigation")
+  test.checks.push("the palette preserves editable chat and shell drafts, including shell mode, with no submission or execution")
   test.checks.push("a second installed terminal reconnects to the same server PID and reads and navigates the same three RAM comments without publishing or regenerating")
+  test.checks.push("on a wide terminal the palette reopens the panel at the newest comment; on Home it keeps the draft in place")
 }
 
 async function verifyNotification(test: HostFixture, { seen, text, snapshot }: Terminal) {
@@ -279,26 +300,58 @@ async function verifyToggleAndList(test: HostFixture, sessionID: string, { keys,
   await seen(clean)
 }
 
-async function verifyPaletteDraft(test: HostFixture, { keys, seen, text, snapshot }: Terminal) {
-  const draft = "Unsent synthetic draft"
-  await keys(draft)
-  await seen(draft)
+async function chooseTeacher(test: HostFixture, { keys, text, snapshot }: Terminal, label: string) {
   await keys("\x10")
   await keys("English teacher")
-  await seen("English teacher")
   await test.until(async () => /English teacher\s+Session/.test(await text()), "palette result before Return")
-  await snapshot("palette")
+  await snapshot(label)
   await keys("\r")
+}
+
+async function verifyPaletteDraft(test: HostFixture, terminal: Terminal, shell: boolean) {
+  const { keys, seen, text, snapshot } = terminal
+  const draft = shell ? "echo unsent-draft-check" : "Unsent synthetic draft"
+  if (shell) {
+    await keys("!")
+    await seen("exit shell mode")
+  }
+  await keys(draft)
+  await seen(draft)
+  await chooseTeacher(test, terminal, shell ? "shell-palette" : "palette")
   await seen("1/3 newest first")
   await seen('1. "First synthetic phrase')
   await keys(escape)
   await test.until(async () => !(await text()).includes("newest first"), "palette view closes cleanly")
   await seen(draft)
+  if (shell) assert.ok((await text()).includes("exit shell mode"), "Closing English teacher converted a shell draft into chat input")
   await keys(" edited")
   await seen(`${draft} edited`)
-  await snapshot("restored-draft")
+  await snapshot(shell ? "restored-shell-draft" : "restored-draft")
   await keys("\x15")
   await test.until(async () => !(await text()).includes(draft), "clear editable draft before terminal exit")
+  if (shell) await keys(escape)
+}
+
+export async function verifyReconnect(test: HostFixture, sessionID: string, restart: () => Promise<void>) {
+  await withTerminal(test, sessionID, "tui-live-restart", async ({ text, keys, seen, snapshot, openTeacher }) => {
+    await openTeacher()
+    await seen("1/3 newest first")
+    await keys("l")
+    await seen("Comments · page 1 · 3 in server memory")
+    await seen("queued maple")
+    await restart()
+    await seen("Comments · page 1 · 0 in server memory")
+    await seen("No comments yet.")
+    await seen("Analysis on")
+    assert.doesNotMatch(await text(), /scrolling elm|queued maple|New comment available\./)
+    await snapshot("reset-list")
+    await keys(escape)
+    await test.until(async () => !(await text()).includes("Comments · page"), "return from reconnected list")
+    await seen("No comments yet.")
+    assert.doesNotMatch(await text(), /scrolling elm|newest first/)
+    await keys(escape)
+  })
+  test.checks.push("a continuously open terminal reconnects at the same endpoint after server restart and discards stale list and selection")
 }
 
 export async function verifyEmptyTui(test: HostFixture, sessionID: string) {

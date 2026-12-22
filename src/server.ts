@@ -67,7 +67,7 @@ function observeSessions(ctx: Plugin.Context, teacher: Teacher, workers: Scope.S
           return admission ? teacher.admit({ ...admission, previousModel: lastModels.get(id) }) : Effect.void
         }
         case "session.inbox.cancelled":
-          // The 2.6.0 inbox API can publish cancellation without a location.
+          // The inbox API can publish cancellation without a location.
           // Only a matching earlier submission in this activation can be revoked.
           if (event.location && !sameLocation(ctx.location, event.location)) return Effect.void
           return teacher.cancelInbox(id, event.data.inboxID, event.durable.seq)

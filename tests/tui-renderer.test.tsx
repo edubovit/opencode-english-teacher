@@ -1,8 +1,8 @@
 import assert from "node:assert/strict"
 import { test } from "node:test"
-import { createSignal } from "solid-js"
-import { testRender } from "@opentui/solid"
-import { KeyCodes } from "@opentui/core/testing"
+import { createSignal, onCleanup, Show } from "solid-js"
+import { testRender, useKeyboard, useTerminalDimensions } from "@opentui/solid"
+import { KeyCodes, MouseButtons } from "@opentui/core/testing"
 import { KeyEvent, parseKeypress, type BoxRenderable, type ScrollBoxRenderable, type TextRenderable } from "@opentui/core"
 import { HueStep, MarkdownToken, SyntaxToken, parseThemeDocument, resolveThemeDocument } from "@opencode/theme/tui"
 import { Teacher, type TeacherUI } from "../src/ui/teacher.tsx"
@@ -10,7 +10,7 @@ import { TeacherModel } from "../src/ui/model.ts"
 import { comment, deferred, fixture, type CommentList, type View } from "./tui-fixtures.ts"
 import plugin from "../tui.ts"
 import sourcePlugin from "../src/tui.tsx"
-import type { Context, Destination, KeymapLayer, Page, Route } from "@opencode/plugin/tui/context"
+import type { Context, KeymapLayer, PanelInput, Route, SlotClaim, ToastOptions } from "@opencode/plugin/tui/context"
 
 function themeFixture(mode: "dark" | "light" = "dark") {
   const primary = "#aaccff", muted = "#8899aa"
@@ -33,7 +33,34 @@ function themeFixture(mode: "dark" | "light" = "dark") {
   }), mode)
 }
 
-async function setup(t: { after(fn: () => void | Promise<void>): void }, width = 80, height = 24, options: { empty?: boolean; child?: boolean; noSession?: boolean; readError?: boolean; error?: string; disabled?: boolean } = {}) {
+// The standalone renderer has no OpenCode keymap. Route unmodified keys to the
+// component layer only in base mode, with the event supplied to named commands.
+function testKeymap() {
+  let mode = "base", active = 0
+  let global!: KeymapLayer
+  const keymap = {
+    mode: { current: () => mode },
+    layer(factory: () => KeymapLayer) {
+      const layer = factory()
+      if (layer.mode === "global") {
+        global = layer
+        return
+      }
+      assert.equal(layer.mode, undefined)
+      assert.ok(layer.commands?.every(command => command.id))
+      active++
+      onCleanup(() => { active-- })
+      useKeyboard(key => {
+        if (mode !== "base" || key.defaultPrevented || key.ctrl || key.meta || key.option || key.shift || key.super || key.hyper) return
+        const command = layer.commands?.find(item => item.bind === key.name)
+        if (command) void command.run(undefined, key)
+      })
+    },
+  } as Context["keymap"]
+  return { keymap, get global() { return global }, active: () => active, setMode(value: string) { mode = value } }
+}
+
+async function setup(t: { after(fn: () => void | Promise<void>): void }, width = 80, height = 24, options: { empty?: boolean; child?: boolean; readError?: boolean; error?: string; disabled?: boolean } = {}) {
   const f = fixture(options.empty ? [] : [comment("newest", true), ...Array.from({ length: 25 }, (_, i) => comment(`older-${i}`))])
   f.data.eligible = !options.child
   f.data.enabled = !options.disabled
@@ -44,13 +71,15 @@ async function setup(t: { after(fn: () => void | Promise<void>): void }, width =
     return structuredClone(await read(...args))
   }
   const model = new TeacherModel(f.remote)
-  let mode = "base", closed = 0, released = 0
+  let closed = 0
+  const keys = testKeymap()
   const [theme, setTheme] = createSignal(themeFixture())
-  const api = {
-    get theme() { return theme() },
-    keymap: { mode: { current: () => mode, push: (next: string) => { mode = next; return () => { released++; mode = "base" } } } },
-  } as TeacherUI
-  const screen = await testRender(() => <Teacher api={api} model={options.noSession ? undefined : model} title="Fixture session" close={() => { closed++ }} />, { width, height })
+  const api: TeacherUI = { get theme() { return theme() }, keymap: keys.keymap }
+  const screen = await testRender(() => {
+    const size = useTerminalDimensions()
+    const panel = { get width() { return size().width }, focused: true, close() { closed++ } }
+    return <Teacher api={api} panel={panel} model={model} title="Fixture session" />
+  }, { width, height })
   t.after(() => screen.dispose())
   const frame = () => screen.captureCharFrame()
   const settle = async () => { await new Promise(resolve => setTimeout(resolve, 25)); await screen.renderOnce(); await screen.renderOnce() }
@@ -62,8 +91,8 @@ async function setup(t: { after(fn: () => void | Promise<void>): void }, width =
     screen.mockInput.pressKey(name)
     await settle()
   }
-  await until(() => options.noSession ? frame().includes("Open a session first.") : options.readError ? !!model.state.error : !!model.state.view)
-  return { ...f, model, screen, frame, settle, until, key, setTheme, setMode: (value: string) => { mode = value }, closed: () => closed, released: () => released }
+  await until(() => options.readError ? !!model.state.error : !!model.state.view)
+  return { ...f, model, screen, frame, settle, until, key, setTheme, setMode: keys.setMode, closed: () => closed, active: keys.active }
 }
 
 for (const [width, height] of [[100, 30], [40, 12]]) test(`production comment wraps, scrolls and contains fixed chrome at ${width}x${height}`, async t => {
@@ -217,14 +246,14 @@ test("native modal mode blocks every teacher navigation and toggle without chang
   assert.equal(view.closed(), 0)
   const body = view.screen.renderer.root.findDescendantById("english-body") as ScrollBoxRenderable
   assert.equal(body.scrollTop, 0)
-  view.setMode("english-teacher")
+  view.setMode("base")
   await view.key("t")
   assert.equal(view.data.enabled, false)
   assert.match(view.frame(), /Analysis off/)
   assert.match(view.frame(), /1\. "original newest/)
 })
 
-test("modified shortcuts never change analysis or navigate, and a held toggle does not reverse itself", async t => {
+test("modified shortcuts and repeated toggle, Enter and Escape events do not change the view", async t => {
   const view = await setup(t)
   for (const sequence of ["\u001b[116;2u", "\u001b[116;9u", "\u001b[116;17u", "\u001b[5;2~"]) {
     await view.key(sequence)
@@ -235,6 +264,43 @@ test("modified shortcuts never change analysis or navigate, and a held toggle do
   assert.equal(view.data.enabled, false)
   await view.key("\u001b[116;1:2u")
   assert.equal(view.data.enabled, false)
+  await view.key("l")
+  await view.key("\u001b[13;1:2u")
+  assert.equal(view.model.state.mode, "list")
+  await view.key(KeyCodes.ESCAPE)
+  await view.key("\u001b[27;1:2u")
+  assert.equal(view.closed(), 0)
+})
+
+test("only an unmodified left click on an action runs it", async t => {
+  const view = await setup(t)
+  const lines = view.frame().split("\n")
+  const y = lines.findIndex(line => line.includes("t off"))
+  assert.ok(y >= 0)
+  const x = lines[y].indexOf("t off")
+  const mouse = view.screen.mockMouse
+  for (const button of [MouseButtons.MIDDLE, MouseButtons.RIGHT]) {
+    await mouse.click(x, y, button)
+    assert.equal(view.data.enabled, true)
+  }
+  await mouse.click(x, y, MouseButtons.LEFT, { modifiers: { shift: true } })
+  assert.equal(view.data.enabled, true)
+  await mouse.click(x - 1, y)
+  assert.equal(view.data.enabled, true)
+  await mouse.drag(x, y, x + 3, y)
+  assert.equal(view.data.enabled, true)
+  await mouse.drag(1, y, x, y)
+  assert.equal(view.closed(), 0)
+  assert.equal(view.data.enabled, true)
+  view.setMode("modal")
+  await mouse.click(x, y)
+  assert.equal(view.data.enabled, true)
+  view.setMode("base")
+  await mouse.pressDown(x, y)
+  assert.equal(view.data.enabled, true)
+  await mouse.release(x, y)
+  await view.until(() => !view.data.enabled)
+  assert.match(view.frame(), /Analysis off/)
 })
 
 test("shrinking the terminal keeps the selected history row visible without another keypress", async t => {
@@ -281,14 +347,10 @@ test("live resolved theme, Unicode and resize keep content and navigation usable
   assert.ok(row.y + row.height <= list.viewport.y + list.viewport.height)
 })
 
-for (const options of [{ empty: true }, { empty: true, disabled: true }, { child: true, empty: true }, { noSession: true }, { empty: true, error: "Provider unavailable: check model configuration." }]) test(`production status state ${JSON.stringify(options)}`, async t => {
+for (const options of [{ empty: true }, { empty: true, disabled: true }, { child: true, empty: true }, { empty: true, error: "Provider unavailable: check model configuration." }]) test(`production status state ${JSON.stringify(options)}`, async t => {
   const view = await setup(t, 60, 16, options)
   const text = view.frame()
-  if (options.noSession) {
-    assert.match(text, /Open a session first\./)
-    assert.doesNotMatch(text, /PgUp|PgDn/)
-  }
-  else if (options.child) {
+  if (options.child) {
     assert.match(text, /unavailable in child sessions/i)
     assert.match(text.replace(/\s+/g, " "), /memory maintenance sessions/)
     assert.doesNotMatch(text, /t off|t on/)
@@ -365,30 +427,49 @@ for (const pane of ["comment", "list"]) test(`an open ${pane} drops its text and
   }
 })
 
-test("production unmount aborts pending request and revokes input mode", async t => {
+test("production unmount aborts pending request and releases the component keymap", async t => {
   const view = await setup(t)
+  assert.equal(view.active(), 1)
   const late = deferred<View>()
   let signal!: AbortSignal
   view.remote.view = (_, request) => { signal = request; return late.promise }
   const refresh = view.model.refresh()
   await view.screen.dispose()
   assert.equal(signal.aborted, true)
-  assert.equal(view.released(), 1)
+  assert.equal(view.active(), 0)
   late.resolve({ ...view.model.state.view!, comment: comment("late") })
   await refresh
   assert.equal(view.closed(), 0)
   assert.notEqual(view.model.state.view?.comment?.id, "late")
 })
 
-async function pluginPage(t: { after(fn: () => void | Promise<void>): void }, entrypoint = plugin) {
+async function pluginPanel(t: { after(fn: () => void | Promise<void>): void }, entrypoint = plugin) {
   const f = fixture([comment("first")])
   type Listener = (event: unknown) => void | Promise<void>
   const listeners = new Map<string, Listener>()
-  let page!: Page, layer!: KeymapLayer
-  const host = { route: { type: "session", sessionID: "session-a" } as Route, destination: undefined as Destination | undefined, mode: "base", reads: 0, toasts: 0, directory: "source-location" }
+  const keys = testKeymap()
+  const [panel, setPanel] = createSignal<PanelInput>()
+  let slot!: SlotClaim<"session.panel">
+  const host = {
+    route: { type: "session", sessionID: "session-a" } as Route,
+    reads: 0,
+    toasts: [] as ToastOptions[],
+    directory: "source-location",
+    removed: false,
+  }
+  const showPanel: Context["ui"]["panel"]["open"] = (name, options) => {
+    if (host.route.type !== "session") return false
+    const { sessionID } = host.route
+    if (panel()?.name === name && panel()?.sessionID === sessionID) return true
+    setPanel({
+      name, sessionID, width: 80, focused: true, presentation: options?.presentation ?? "panel",
+      close: () => setPanel(undefined), focus() {}, toggleFullscreen() {},
+    })
+    return true
+  }
   const api = {
     theme: themeFixture(),
-    keymap: { layer: (factory: () => KeymapLayer) => { layer = factory() }, mode: { current: () => host.mode, push: (next: string) => { host.mode = next; return () => { host.mode = "base" } } } },
+    keymap: keys.keymap,
     data: {
       on: (name: string, callback: Listener) => {
         assert.ok(!listeners.has(name))
@@ -409,25 +490,29 @@ async function pluginPage(t: { after(fn: () => void | Promise<void>): void }, en
       }),
     },
     ui: {
-      router: { register: (value: Page) => { page = value; return () => {} }, current: () => host.route, navigate: (value: Destination) => { host.destination = value } },
-      toast: { show: () => { host.toasts++ } },
+      slot(value: SlotClaim<"session.panel">) {
+        assert.equal(value.append, "session.panel")
+        slot = value
+        return () => { host.removed = true }
+      },
+      panel: { open: showPanel },
+      toast: { show: (toast: ToastOptions) => host.toasts.push(toast) },
     },
   } as unknown as Context
   const cleanup = await entrypoint.setup(api)
   t.after(() => cleanup?.())
-  async function open() {
-    const screen = await testRender(() => page.render({ data: { sessionID: "session-a" } }), { width: 80, height: 20 })
-    t.after(() => screen.dispose())
-    const settle = async () => { await new Promise(resolve => setTimeout(resolve, 30)); await screen.renderOnce(); await screen.renderOnce() }
-    return { screen, settle }
-  }
-  return { f, listeners, layer, host, open, cleanup }
+  const screen = await testRender(() => <Show keyed when={panel()}>{input => slot.render(input)}</Show>, { width: 80, height: 20 })
+  t.after(() => screen.dispose())
+  const settle = async () => { await new Promise(resolve => setTimeout(resolve, 30)); await screen.renderOnce(); await screen.renderOnce() }
+  const layer = keys.global
+  const open = () => layer.commands![0].run()
+  return { f, listeners, layer, host, keys, open, cleanup, panel, showPanel, screen, settle }
 }
 
 for (const stage of ["command", "subscription"]) test(`a failed ${stage} registration leaves no live listeners`, async () => {
   const listeners = new Set<string>()
   const api = {
-    ui: { router: { register: () => () => {} } },
+    ui: { slot: () => () => {} },
     data: {
       on: (name: string) => {
         if (stage === "subscription" && listeners.size === 2) throw Error("registration failed")
@@ -441,29 +526,65 @@ for (const stage of ["command", "subscription"]) test(`a failed ${stage} registr
   assert.equal(listeners.size, 0)
 })
 
-test("configured command keys yield to native modes and teardown releases a still-mounted page", async t => {
-  const { host, layer, open, cleanup, listeners } = await pluginPage(t, sourcePlugin)
+test("keyboard invocations yield to native modes and teardown releases a still-mounted panel", async t => {
+  const { host, layer, keys, panel, screen, settle, cleanup, listeners } = await pluginPanel(t, sourcePlugin)
   const command = layer.commands![0]
   const event = new KeyEvent(parseKeypress(KeyCodes.F6)!)
-  host.mode = "modal"
+  keys.setMode("modal")
   assert.equal(command.run(undefined, event), false)
-  assert.equal(host.destination, undefined)
-  host.mode = "base"
+  assert.equal(panel(), undefined)
+  keys.setMode("base")
   await command.run(undefined, event)
-  assert.deepEqual(host.destination, { type: "plugin", name: "english", data: { sessionID: "session-a" } })
-  const { screen, settle } = await open()
   await settle()
-  assert.equal(host.mode, "english-teacher")
+  assert.equal(keys.active(), 1)
+  assert.equal(host.reads, 1)
+  event.repeated = true
+  await command.run(undefined, event)
+  await settle()
+  assert.equal(host.reads, 1)
   await cleanup?.()
   await settle()
-  assert.equal(host.mode, "base")
+  assert.equal(keys.active(), 0)
+  assert.equal(host.removed, true)
   assert.equal(listeners.size, 0)
   assert.doesNotMatch(screen.captureCharFrame(), /original first/)
 })
 
-test("session moves revoke old reads and reload only the affected page at its new location", async t => {
-  const { host, f, open, listeners } = await pluginPage(t, sourcePlugin)
-  const { screen, settle } = await open()
+test("outside a session the command only explains how to open the teacher", async t => {
+  const { host, open, panel, keys } = await pluginPanel(t)
+  for (const route of [{ type: "home" }, { type: "plugin", id: "another-plugin", name: "review" }] as const) {
+    host.route = route
+    await open()
+    assert.deepEqual(host.toasts.pop(), { title: "English teacher", message: "Open a session first.", variant: "info" })
+    assert.equal(host.route, route)
+    assert.equal(panel(), undefined)
+    assert.equal(keys.active(), 0)
+    assert.equal(host.reads, 0)
+  }
+})
+
+test("the teacher renders only its selected panel and Escape closes without navigating", async t => {
+  const { host, panel, showPanel, keys, open, screen, settle } = await pluginPanel(t)
+  showPanel("another-plugin.review")
+  await settle()
+  assert.equal(keys.active(), 0)
+  assert.equal(host.reads, 0)
+  assert.doesNotMatch(screen.captureCharFrame(), /English teacher/)
+  await open()
+  await settle()
+  assert.equal(panel()?.presentation, "fullscreen")
+  assert.equal(keys.active(), 1)
+  assert.match(screen.captureCharFrame(), /original first/)
+  screen.mockInput.pressEscape()
+  await settle()
+  assert.equal(panel(), undefined)
+  assert.equal(keys.active(), 0)
+  assert.deepEqual(host.route, { type: "session", sessionID: "session-a" })
+})
+
+test("session moves revoke old reads and reload only the affected panel at its new location", async t => {
+  const { host, f, open, listeners, screen, settle } = await pluginPanel(t, sourcePlugin)
+  await open()
   await settle()
   screen.mockInput.pressKey("l")
   await settle()
@@ -491,17 +612,19 @@ test("session moves revoke old reads and reload only the affected page at its ne
 })
 
 test("public entrypoint preserves live selection, resets on reconnect and forgets a restarted server's rows", async t => {
-  const { f, listeners, layer, host, open } = await pluginPage(t)
+  const { f, listeners, layer, host, keys, panel, screen, settle } = await pluginPanel(t)
   assert.equal(layer.mode, "global")
   assert.equal(layer.commands?.length, 1)
   const command = layer.commands![0]
+  assert.equal(command.id, "english-teacher.open")
   assert.equal(command.title, "English teacher")
   assert.equal(command.slash?.name, "english")
   assert.equal(command.palette, true)
   assert.equal(command.bind, undefined)
   await command.run()
-  assert.deepEqual(host.destination, { type: "plugin", name: "english", data: { sessionID: "session-a" } })
-  const { screen, settle } = await open()
+  const originalPanel = panel()
+  assert.equal(originalPanel?.sessionID, "session-a")
+  assert.equal(originalPanel?.presentation, "fullscreen")
   const corrected = async (commentID: string) => {
     const event = { location: { directory: "source-location" }, data: { sessionID: "session-a", sessionTitle: "Source session", commentID } }
     await listeners.get("rpc.english-teacher.corrected")!(event)
@@ -509,7 +632,7 @@ test("public entrypoint preserves live selection, resets on reconnect and forget
   await settle()
   assert.match(screen.captureCharFrame(), /original first/)
   await corrected("first")
-  assert.equal(host.toasts, 1)
+  assert.equal(host.toasts.length, 1)
   f.data.items.unshift(comment("next"))
   const changed = () => listeners.get("rpc.english-teacher.changed")!({ data: { sessionID: "session-a" } })
   changed()
@@ -523,15 +646,15 @@ test("public entrypoint preserves live selection, resets on reconnect and forget
   assert.ok(host.reads > before)
   assert.match(screen.captureCharFrame(), /original next/)
   assert.match(screen.captureCharFrame(), /1\/2/)
-  assert.equal(host.toasts, 1)
+  assert.equal(host.toasts.length, 1)
   await corrected("first")
-  assert.equal(host.toasts, 1)
+  assert.equal(host.toasts.length, 1)
   await corrected("next")
-  assert.equal(host.toasts, 2)
+  assert.equal(host.toasts.length, 2)
   connected()
   await settle()
   await corrected("next")
-  assert.equal(host.toasts, 2)
+  assert.equal(host.toasts.length, 2)
   f.data.items.unshift(comment("latest"))
   const late = deferred<View>()
   const read = f.remote.view
@@ -546,9 +669,13 @@ test("public entrypoint preserves live selection, resets on reconnect and forget
   changed()
   await settle()
   assert.ok(pendingSignal)
-  host.route = { type: "plugin", id: "opencode-english-teacher", name: "english", data: { sessionID: "session-a" } }
+  screen.mockInput.pressKey("l")
+  await settle()
+  assert.match(screen.captureCharFrame(), /page 1 · 3 in server memory/)
   await command.run()
   await settle()
+  assert.equal(panel(), originalPanel)
+  assert.equal(keys.active(), 1)
   assert.equal(pendingSignal.aborted, true)
   assert.match(screen.captureCharFrame(), /original latest/)
   assert.match(screen.captureCharFrame(), /1\/3/)
@@ -568,16 +695,13 @@ test("public entrypoint preserves live selection, resets on reconnect and forget
   await settle()
   assert.match(screen.captureCharFrame(), /No comments yet\./)
   assert.doesNotMatch(screen.captureCharFrame(), /original latest|1\/3/)
-  assert.equal(host.toasts, 2)
-  assert.equal(host.mode, "english-teacher")
-  host.route = { type: "home" }
-  await command.run()
-  assert.deepEqual(host.destination, { type: "plugin", name: "english", data: {} })
+  assert.equal(host.toasts.length, 2)
+  assert.equal(keys.active(), 1)
 })
 
 test("native deletion clears only its session's panes immediately, without waiting for the server", async t => {
-  const { f, listeners, host, open } = await pluginPage(t)
-  const { screen, settle } = await open()
+  const { f, listeners, panel, open, screen, settle } = await pluginPanel(t)
+  await open()
   await settle()
   assert.match(screen.captureCharFrame(), /original first/)
   screen.mockInput.pressKey("l")
@@ -613,5 +737,5 @@ test("native deletion clears only its session's panes immediately, without waiti
   assert.doesNotMatch(screen.captureCharFrame(), forgotten)
   screen.mockInput.pressEscape()
   await settle()
-  assert.deepEqual(host.destination, { type: "home" })
+  assert.equal(panel(), undefined)
 })

@@ -39,7 +39,7 @@ interface Job extends Work {
   owner: Effect.Effect<SessionSnapshot, unknown>
   decision: ReturnType<Store["reserveSession"]>
   deadline: number
-  phase: "checking" | "pending" | "settled"
+  phase: "reserved" | "checking" | "pending" | "settled"
 }
 
 function failureMessage(error: unknown) {
@@ -55,7 +55,7 @@ export function createJobs(context: JobContext) {
   const permits = Semaphore.makeUnsafe(concurrency)
   const jobs = new Set<Job>()
   const reporting = new Map<string, Work>()
-  const seen = new Map<string, Set<string>>()
+  const lastAdmission = new Map<string, number>()
   const outcomes = new Map<string, { order: number; message: string | null }>()
 
   function record({ sessionID, order }: Admission, message: string | null) {
@@ -86,6 +86,7 @@ export function createJobs(context: JobContext) {
   // The initial reservation fixes the opt-in decision and model before any
   // wait for a generation slot. Neither can be inferred from a later message.
   const prepare = Effect.fnUntraced(function* (job: Job) {
+    job.phase = "checking"
     const snapshot = yield* job.owner
     const eligible = isEligible(snapshot) && (yield* enabled(job))
     const text = eligible ? prepareText(job.admission.text) : ""
@@ -166,17 +167,21 @@ export function createJobs(context: JobContext) {
     let count = 0
     for (const job of jobs) {
       if (!job.valid || job.phase === "settled") continue
-      if (sessionID === undefined || job.admission.sessionID === sessionID) count++
+      // Reservations occupy capacity, but a status read ahead of them in the
+      // session FIFO must not count input that may be silently excluded.
+      if (sessionID === undefined || (job.phase !== "reserved" && job.admission.sessionID === sessionID)) count++
     }
     return count
   }
 
   const admit = Effect.fnUntraced(function* (admission: Admission, options: Options, owner: Job["owner"]) {
-    const { sessionID, id } = admission
-    const admissions = seen.get(sessionID) ?? new Set<string>()
-    if (admissions.has(id) || history.has(sessionID, id)) return
-    admissions.add(id)
-    seen.set(sessionID, admissions)
+    const { sessionID, id, order } = admission
+    // The host serializes durable events per session and delivers them in order.
+    // One sequence number also covers skipped and cancelled checks without
+    // keeping every enqueue ID for the lifetime of a busy location.
+    if (order <= (lastAdmission.get(sessionID) ?? -1)) return
+    lastAdmission.set(sessionID, order)
+    if (history.has(sessionID, id)) return
 
     const oversized = (admission.sourceLength ?? admission.text.length) > MAX_INPUT
     if (oversized || pending() >= concurrency + queued) {
@@ -203,7 +208,7 @@ export function createJobs(context: JobContext) {
     }
     const job: Job = {
       admission, options, owner, decision: store.reserveSession(sessionID),
-      deadline: now() + DEADLINE_MS, valid: true, phase: "checking",
+      deadline: now() + DEADLINE_MS, valid: true, phase: "reserved",
     }
     jobs.add(job)
     job.fiber = yield* run(job).pipe(
@@ -226,7 +231,7 @@ export function createJobs(context: JobContext) {
     sessionIDs: () => new Set(Array.from(jobs, job => job.admission.sessionID)),
     error: (id: string) => outcomes.get(id)?.message ?? null,
     forget(id: string) {
-      seen.delete(id)
+      lastAdmission.delete(id)
       outcomes.delete(id)
     },
   }

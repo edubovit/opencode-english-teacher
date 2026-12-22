@@ -98,22 +98,36 @@ function generated({ text, metadata }: z.infer<typeof UserText>) {
   if (metadata?.sessionOrigin && SessionOrigin.safeParse(metadata.sessionOrigin).success) return true
   if (metadata?.automation && AutomationMarker.safeParse(metadata.automation).success) return true
   if (metadata?.source === "goal" && typeof metadata.goalID === "string") return true
-  // Web Rewind has no attachment metadata. An optional note precedes the frame report.
-  if (text.length <= MAX_INPUT && /(?:^|\n\n)## Rewind \(\d+×\d+ pt, frames \d+\.\.\d+, \d+\.\d{2}s\)(?:\n|$)/u.test(text)) return true
   const opening = text.slice(0, 256).replaceAll("\r\n", "\n")
   return generatedOpenings.some(prefix => opening.startsWith(prefix))
+}
+
+// Desktop sends session pills as inline IDs, not structured mentions. Only the
+// titles can differ in displayText; verify the surrounding words in order.
+const sessionMention = /(?<![\w/:@-])@session:ses_[A-Za-z0-9]+(?![\w/-])/gu
+
+function matchesDisplay(body: string, display: string) {
+  if (body === display) return true
+  const [prefix, ...gaps] = body.split(sessionMention)
+  const suffix = gaps.pop()
+  if (suffix === undefined || !display.startsWith(prefix + "@")) return false
+  let at = prefix.length + 1
+  for (const gap of gaps) {
+    const next = display.indexOf(gap + "@", at + 1)
+    if (next === -1) return false
+    at = next + gap.length + 1
+  }
+  return display.length > at + suffix.length && display.endsWith(suffix)
 }
 
 // Desktop's model_text puts quotes before the composer text, then path references
 // and notes after it. Use displayText only to confirm a span of the actual prompt.
 function composerText({ text, metadata }: z.infer<typeof UserText>) {
   const { displayText, comments = [], attachments = [] } = metadata ?? {}
-  if (!comments.length && !attachments.length) {
-    // Queue edits can retain the original suffix after all references were removed.
-    if (metadata?.comments && metadata.attachments && displayText !== undefined && displayText !== text) return ""
-    return text
-  }
-  if (typeof displayText !== "string" || displayText.length > text.length || !displayText.trim()) return ""
+  // Desktop sends both arrays even when queue edits removed every reference.
+  const presentation = metadata?.comments && metadata.attachments && displayText !== undefined
+  if (!presentation && !comments.length && !attachments.length) return text
+  if (typeof displayText !== "string" || displayText.length > MAX_INPUT || !displayText.trim()) return ""
 
   // Desktop Rewind fills both text fields from the same generated bundle summary.
   if (!comments.length && attachments.length === 2 && attachments.every(a => !a.mentions?.length) &&
@@ -132,8 +146,13 @@ function composerText({ text, metadata }: z.infer<typeof UserText>) {
     text = text.slice(prefix.length)
   }
 
-  const [body, ...tail] = text.split(/\n(?=Attached file(?:: | \()|The user (?:made the following comment regarding |referenced ))/u)
-  if (body !== displayText || tail.length !== attachments.length + notes.length) return ""
+  // Only the final context entries are generated. The same wording can be typed.
+  const parts = text.split(/\n(?=Attached file(?:: | \()|The user (?:made the following comment regarding |referenced ))/u)
+  const count = attachments.length + notes.length
+  if (parts.length <= count) return ""
+  const tail = parts.splice(parts.length - count)
+  const body = parts.join("\n")
+  if (!matchesDisplay(body, displayText)) return ""
   let index = 0
   for (const { path, mentions } of attachments) {
     const line = tail[index++]
@@ -155,6 +174,18 @@ function composerText({ text, metadata }: z.infer<typeof UserText>) {
   return body
 }
 
+function withoutInlineContext(text: string) {
+  // run --file and Mini append all text files. A file can itself contain </file>.
+  if (text.endsWith("\n</file>")) {
+    const file = text.search(/(?:^|\r?\n\r?\n)<file name="/u)
+    if (file !== -1) text = text.slice(0, file)
+  }
+  // ACP flattens embedded text resources into [absolute path or URI]\n<body>.
+  // There is no delimiter to distinguish later input from the resource itself.
+  const resource = text.search(/(?:^|\r?\n)\[(?:\/|[a-z][a-z0-9+.-]*:\S)[^\n]*\]\r?\n/iu)
+  return resource === -1 ? text : text.slice(0, resource)
+}
+
 function mentionOffset(text: string, { text: label, start, end }: z.infer<typeof Mention>) {
   if (!label || label.length > text.length) return -1
   if (Number.isSafeInteger(start) && start >= 0 && end === start + label.length && text.startsWith(label, start)) {
@@ -172,14 +203,20 @@ export function admittedText(payload: z.infer<typeof UserText>): string {
   let count = files.length + agents.length + skills.length
   for (const path of paths) count += path.mentions?.length || 1
   if (count > MAX_ATTACHMENTS) return ""
-  const text = composerText(payload)
-  if (!text || !count) return text
+  const text = withoutInlineContext(composerText(payload))
+  // Web Rewind has no attachment metadata. An optional note precedes the frame report.
+  if (!text || /(?:^|\n\n)## Rewind \(\d+×\d+ pt, frames \d+\.\.\d+, \d+\.\d{2}s\)(?:\n|$)/u.test(text)) return ""
+  const ranges: [number, number][] = []
+  for (const token of text.matchAll(sessionMention)) {
+    if (count + ranges.length >= MAX_ATTACHMENTS) return ""
+    ranges.push([token.index, token.index + token[0].length])
+  }
+  if (!count && !ranges.length) return text
 
   const mentions = paths.flatMap(path => path.mentions ?? [])
   for (const { mention } of [...files, ...agents, ...skills]) {
     if (mention) mentions.push(mention)
   }
-  const ranges: [number, number][] = []
   for (const mention of mentions) {
     const at = mentionOffset(text, mention)
     if (at === -1) return ""

@@ -48,6 +48,33 @@ test("admission accepts only same-location user text and excludes attachment bod
   assert.equal(admissionFromEvent({ ...event, type: "session.message.updated" }, location), undefined)
 })
 
+test("run and Mini append text files to the prompt, outside the structured attachments", () => {
+  const body = "中 @doc gives advices."
+  const file = '<file name="private.md">\n@doc\n</file>\nStill private prose.\n</file>'
+  const text = `${body}\n\n${file}\n\n<file name="other.txt">\nMore private prose.\n</file>`
+  assert.equal(admittedText({ text }), body)
+  const files = [{ mention: { start: 3, end: 7, text: "@doc" } }]
+  const selected = admissionFromEvent(inboxEvent({ text, files }), location)
+  assert.equal(selected?.text, "中 [omitted] gives advices.")
+  assert.equal(selected?.sourceLength, text.length)
+  assert.equal(admissionFromEvent(inboxEvent({ text: `\n\n${file}` }), location), undefined)
+  const report = "## Rewind (800×640 pt, frames 12..30, 0.30s)"
+  assert.equal(admittedText({ text: `${body}\n\n<file name="trace.md">\n\n${report}\n</file>` }), body)
+  const example = 'How do I use <file name="example"> in this document?'
+  assert.equal(admittedText({ text: example }), example)
+})
+
+test("ACP embedded text resources have no end marker; keep only the preceding user prose", () => {
+  const body = "This example gives advices."
+  for (const label of ["/src/a.ts:12", "C:/my notes.txt", "untitled:notes", "mcp://context/report"]) {
+    const resource = `[${label}]\nPrivate resource.\n\nStill private.`
+    assert.equal(admissionFromEvent(inboxEvent({ text: resource }), location), undefined)
+    assert.equal(admittedText({ text: `${body}\n${resource}` }), body)
+  }
+  const prose = `[My example]\n[Note: this is mine]\n[the guide](https://example.com)\n${body}`
+  assert.equal(admittedText({ text: prose }), prose)
+})
+
 test("agent prompts to a root are excluded even from itself or a child; sibling user prompts remain eligible", () => {
   const text = "This example gives advices."
   for (const sessionID of ["one", "child", "other-root"]) {
@@ -112,6 +139,36 @@ test("Desktop mention offsets apply to the typed body even when quotes repeat th
   const selected = admissionFromEvent(inboxEvent({ text, metadata, files }), location)
   assert.equal(selected?.text, "Please check [omitted] and [omitted] ([omitted]).\nThis gives advices.")
   assert.doesNotMatch(JSON.stringify(selected), /private|SECRET|@doc|quote/i)
+})
+
+test("Desktop rewrites session titles to inline IDs before computing attachment offsets", () => {
+  const token = "@session:ses_0123456789abcdefghijklmnop"
+  const body = `Compare ${token} and ${token} with @doc. This gives advices.`
+  const displayText = "Compare @Private first title and @Secret second title with @doc. This gives advices."
+  const start = body.indexOf("@doc")
+  const files = [{ mention: { start, end: start + 4, text: "@doc" } }]
+  const metadata = { displayText, comments: [], attachments: [] }
+  const expected = "Compare [omitted] and [omitted] with [omitted]. This gives advices."
+  assert.equal(admissionFromEvent(inboxEvent({ text: body, metadata, files }), location)?.text, expected)
+  const quoted = {
+    text: `> Private quote.\n\n${body}`,
+    metadata: { ...metadata, comments: [{ type: "quote", text: "Private quote." }] },
+    files,
+  }
+  assert.equal(admissionFromEvent(inboxEvent(quoted), location)?.text, expected)
+  assert.equal(admissionFromEvent(inboxEvent({ text: token }), location), undefined)
+  for (const text of [body + "\nPrivate suffix.", `Private prefix.\n${body}`, body.replace(" and ", " or ")]) {
+    assert.equal(admissionFromEvent(inboxEvent({ text, metadata, files }), location), undefined)
+  }
+})
+
+test("Desktop notes do not consume matching words inside verified user prose", () => {
+  const displayText = "This gives advices.\nThe user referenced my example."
+  const text = `${displayText}\nThe user referenced the private page.`
+  const comments = [{ type: "note", subject: "the private page", comment: "" }]
+  const metadata = { displayText, comments, attachments: [] }
+  assert.equal(admissionFromEvent(inboxEvent({ text, metadata }), location)?.text, displayText)
+  assert.equal(admissionFromEvent(inboxEvent({ text, metadata: { ...metadata, comments: [] } }), location), undefined)
 })
 
 test("Desktop attachment-only, ambiguous or inconsistent context is skipped", () => {

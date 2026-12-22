@@ -185,6 +185,58 @@ test("an in-flight status refresh does not swallow explicit comment navigation",
   model.dispose()
 })
 
+test("a toggle interrupts a background read, then refreshes the same selection without a second write", async () => {
+  const { data, remote, status } = fixture()
+  const model = new TeacherModel(remote)
+  await model.refresh()
+  await model.navigate("older")
+  const previous = model.state.view!
+  const read = remote.view
+  const late = deferred<View>()
+  let signal!: AbortSignal
+  remote.view = (_, request) => { signal = request; return late.promise }
+  const refreshing = model.refresh()
+  const write = deferred<ReturnType<typeof status>>()
+  const writes: boolean[] = []
+  remote.setEnabled = enabled => { writes.push(enabled); return write.promise }
+  const changing = model.toggle()
+  assert.ok(signal.aborted)
+  assert.equal(model.state.loading, false)
+  assert.equal(model.state.toggling, true)
+  assert.equal(model.state.view?.status.enabled, true)
+  await model.toggle()
+  assert.deepEqual(writes, [false])
+
+  let reads = 0
+  remote.view = (input, signal) => { reads++; return read(input, signal) }
+  data.enabled = false
+  write.resolve(status())
+  data.items.unshift(comment("arrival"))
+  await changing
+  late.resolve(previous)
+  await refreshing
+  assert.equal(reads, 1)
+  assert.equal(model.state.view?.status.enabled, false)
+  assert.equal(model.state.view?.comment?.id, "older")
+  assert.equal(model.state.view?.position, 3)
+  model.dispose()
+})
+
+test("a toggle cannot cancel an explicit navigation", async () => {
+  const { remote, data, status } = fixture()
+  const model = new TeacherModel(remote)
+  await model.refresh()
+  const next = deferred<View>()
+  remote.view = () => next.promise
+  const paging = model.navigate("older")
+  await model.toggle()
+  assert.equal(data.enabled, true)
+  next.resolve({ status: status(), comment: data.items[1], position: 2, total: 2 })
+  await paging
+  assert.equal(model.state.view?.comment?.id, "older")
+  model.dispose()
+})
+
 test("back/dispose cancels pending reads and prevents late state publication", async () => {
   const { remote, status } = fixture()
   const model = new TeacherModel(remote)

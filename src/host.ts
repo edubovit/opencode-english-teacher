@@ -3,7 +3,7 @@ import { Brand, Effect } from "effect"
 import { z } from "zod"
 import type { Location, SessionSnapshot } from "./admission.ts"
 import { AnalysisError } from "./analysis.ts"
-import { ModelUnavailable } from "./config.ts"
+import { ConfigError, ModelUnavailable } from "./config.ts"
 import type { ModelRef } from "./contracts.ts"
 import { PromptFileError, readTeacherPrompt } from "./prompt-file.ts"
 
@@ -59,10 +59,15 @@ export const resolveSourceModel = Effect.fnUntraced(function* (session: SessionS
     return session.model
   }
   const agents = yield* catalog.agents()
-  const agent = session.agent
+  const agent = session.agent !== undefined
     ? agents.find(agent => agent.id === session.agent)
     : agents.find(agent => !agent.hidden && agent.mode !== "subagent")
-  if (agent?.model && catalogEntry(available, agent.model)) return agent.model
+  // The runner stops if it cannot resolve the agent. Falling through here
+  // could send this session's prose to another project's recent provider.
+  if (!agent) {
+    return yield* Effect.fail(new ConfigError("The session agent is unavailable. Select an agent or configure a teacher model."))
+  }
+  if (agent.model && catalogEntry(available, agent.model)) return agent.model
   if (previous && catalogEntry(available, previous)) return previous
 
   const selected = yield* catalog.defaultModel()
@@ -79,6 +84,13 @@ function generationError(error: unknown) {
   if (!error || typeof error !== "object" || !("_tag" in error)) return error
   if (error._tag === "Generate.ModelNotFoundError" || error._tag === "Generate.UnsupportedModelError") {
     return new ModelUnavailable()
+  }
+  if (error._tag === "Generate.InvalidRequestError") {
+    if ("field" in error && error.field === "model.variant") return new ModelUnavailable()
+    return new AnalysisError("OpenCode could not prepare the English analysis request. Check the model and provider settings.")
+  }
+  if (error._tag === "Generate.UnavailableError") {
+    return new AnalysisError("English analysis is unavailable. Check the selected model and provider sign-in.")
   }
   if (error._tag !== "Generate.ProviderRequestError" || !("reason" in error)) return error
   switch (error.reason) {

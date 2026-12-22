@@ -43,8 +43,8 @@ serverTest("source-model adapter follows explicit session, agent, last step and 
   assert.deepEqual(yield* resolveSourceModel(session, catalog, model), agentModel)
   assert.deepEqual(yield* resolveSourceModel({ ...session, agent: "other" }, catalog, model), model)
   assert.deepEqual(yield* resolveSourceModel({ ...session, agent: "other" }, catalog), fallback)
-  const absentAgent = { ...catalog, models: () => Effect.succeed([standard]) }
-  assert.deepEqual(yield* resolveSourceModel(session, absentAgent, model), fallback)
+  const unavailablePreference = { ...catalog, models: () => Effect.succeed([standard]) }
+  assert.deepEqual(yield* resolveSourceModel(session, unavailablePreference, model), fallback)
   const missing = {
     agents: () => Effect.succeed([]),
     models: () => Effect.succeed([]),
@@ -120,6 +120,29 @@ serverTest("a model must accept and produce text before receiving prose", functi
   assert.equal((yield* teacher.status("one")).error, null)
 })
 
+serverTest("a missing agent cannot reroute implicit checks to a previous or default provider", function* (f) {
+  const fallback = { ...availableModel, providerID: "different", package: "fixture" }
+  let defaults = 0
+  f.host.sourceModel = (session, previous) => resolveSourceModel(session, {
+    agents: () => Effect.succeed([{ id: "child", mode: "subagent" }, { id: "internal", hidden: true }]),
+    models: () => Effect.succeed([availableModel, fallback]),
+    defaultModel: () => Effect.sync(() => { defaults++; return fallback }),
+  }, previous)
+  const teacher = yield* f.start()
+  const session = f.sessions.get("one")!
+  delete session.model
+  session.agent = "removed"
+  yield* teacher.admit({ ...admission(1), previousModel: model })
+  yield* settled(teacher)
+  assert.match((yield* teacher.status("one")).error!, /agent is unavailable/)
+  delete session.agent
+  yield* teacher.admit(admission(2))
+  yield* settled(teacher)
+  assert.match((yield* teacher.status("one")).error!, /agent is unavailable/)
+  assert.equal(defaults, 0)
+  assert.equal(f.calls.length, 0)
+})
+
 serverTest("generation errors identify the provider failure without disclosing the response", function* (f) {
   let failure: object
   const { generate } = adapter({ experimental: { generate: { text: () => Effect.fail(failure) } } })
@@ -137,6 +160,19 @@ serverTest("generation errors identify the provider failure without disclosing t
     assert.match(status.error!, expected)
     assert.doesNotMatch(status.error!, /SECRET/)
     assert.equal(status.count, 0)
+  }
+  for (const [error, expected] of [
+    [{ _tag: "Generate.InvalidRequestError", field: "model.variant" }, /variant is unavailable/],
+    [{ _tag: "Generate.InvalidRequestError", field: "model" }, /model and provider settings/],
+    [{ _tag: "Generate.UnavailableError" }, /provider sign-in/],
+    [{ _tag: "SECRET_UNKNOWN" }, /provider status/],
+  ] as const) {
+    failure = { ...error, message: "SECRET_BODY", service: "SECRET_PROVIDER" }
+    yield* teacher.admit(admission(++order))
+    yield* settled(teacher)
+    const status = yield* teacher.status("one")
+    assert.match(status.error!, expected)
+    assert.doesNotMatch(status.error!, /SECRET/)
   }
   assert.deepEqual(f.notifications, [])
 })

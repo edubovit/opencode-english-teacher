@@ -1,11 +1,12 @@
 import { Plugin } from "@opencode/plugin/tui"
+import type { PanelInput } from "@opencode/plugin/tui/context"
 import { createSignal, onCleanup, Show } from "solid-js"
 import { PLUGIN_ID } from "./contracts.ts"
 import { teacherRemote, watchTeacher } from "./ui/client.ts"
 import { TeacherModel } from "./ui/model.ts"
-import { INPUT_MODE, Teacher } from "./ui/teacher.tsx"
+import { Teacher } from "./ui/teacher.tsx"
 
-const PAGE = "english"
+const PANEL = `${PLUGIN_ID}.comments`
 
 export default Plugin.define({
   id: PLUGIN_ID,
@@ -13,31 +14,24 @@ export default Plugin.define({
     const views = new Map<TeacherModel, string>()
     const [opening, setOpening] = createSignal(1)
 
-    function renderTeacher(sessionID?: string) {
-      const model = sessionID ? new TeacherModel(teacherRemote(api, sessionID)) : undefined
-      if (model && sessionID) {
-        views.set(model, sessionID)
-        onCleanup(() => views.delete(model))
-      }
-
-      function close() {
-        if (!opening()) return
-        if (sessionID && !model?.state.deleted) api.ui.router.navigate({ type: "session", sessionID })
-        else api.ui.router.navigate({ type: "home" })
-      }
+    function renderTeacher(panel: PanelInput) {
+      const { sessionID } = panel
+      const model = new TeacherModel(teacherRemote(api, sessionID))
+      views.set(model, sessionID)
+      onCleanup(() => views.delete(model))
 
       return <Teacher
         api={api}
+        panel={panel}
         model={model}
-        title={sessionID ? api.data.session.get(sessionID)?.title || sessionID : ""}
-        close={close}
+        title={api.data.session.get(sessionID)?.title || sessionID}
       />
     }
 
-    const routeOff = api.ui.router.register({
-      name: PAGE,
-      render: ({ data }) => <Show keyed when={opening()}>
-        {(_generation) => renderTeacher(typeof data?.sessionID === "string" ? data.sessionID : undefined)}
+    const removePanel = api.ui.slot({
+      append: "session.panel",
+      render: panel => <Show keyed when={panel.name === PANEL && opening()}>
+        {(_generation) => renderTeacher(panel)}
       </Show>,
     })
 
@@ -51,19 +45,14 @@ export default Plugin.define({
         slash: { name: "english" },
         run(_input, key) {
           if (!opening()) return
-          // The global layer also receives user-configured bindings in native dialogs.
-          if (key) {
-            const mode = api.keymap.mode.current()
-            if (mode !== "base" && mode !== INPUT_MODE) return false
-            if (key.repeated) return
+          // A keyboard invocation must yield to native dialogs above the panel.
+          if (key && api.keymap.mode.current() !== "base") return false
+          if (key?.repeated) return
+          // The host keeps an already-open panel mounted. Reopen our contents at the latest comment.
+          setOpening(value => value + 1)
+          if (!api.ui.panel.open(PANEL, { presentation: "fullscreen" })) {
+            api.ui.toast.show({ title: "English teacher", message: "Open a session first.", variant: "info" })
           }
-          const route = api.ui.router.current()
-          if (route.type === "plugin" && route.id === PLUGIN_ID && route.name === PAGE) {
-            setOpening(value => value + 1)
-            return
-          }
-          const data = route.type === "session" && route.sessionID ? { sessionID: route.sessionID } : {}
-          api.ui.router.navigate({ type: "plugin", name: PAGE, data })
         },
       }],
     }))
@@ -86,7 +75,7 @@ export default Plugin.define({
     return () => {
       setOpening(0)
       stopWatching()
-      routeOff()
+      removePanel()
     }
   },
 })

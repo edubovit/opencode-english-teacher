@@ -1,4 +1,6 @@
 import assert from "node:assert/strict"
+import { spawn } from "node:child_process"
+import { once } from "node:events"
 import { mkdir, readFile, writeFile, unlink } from "node:fs/promises"
 import { join } from "node:path"
 import { DEFAULT_TEACHER_PROMPT } from "../src/analysis.ts"
@@ -24,6 +26,7 @@ async function run(test: HostFixture, options: ReturnType<typeof parseArgs>) {
 
   const { root, other, beforeToggle } = await verifySettings(steps)
   const first = await verifyIsolation(steps, root, beforeToggle)
+  await verifyCliFile(steps)
   await verifySilentResults(steps, root, first)
   await verifyPromptFile(steps, root)
   await verifyExclusions(steps, root)
@@ -34,6 +37,7 @@ async function run(test: HostFixture, options: ReturnType<typeof parseArgs>) {
   await verifyDisable(steps, root)
   const { deleted, independentHistory } = await verifyDeletion(steps, busy)
   await verifyImplicitModels(steps)
+  await verifyPersistent(steps)
 
   const serverPID = (await test.client.server.info()).pid
   const history = { serverPID, root, first, busy, cursor, olderID, independentHistory }
@@ -47,7 +51,7 @@ async function run(test: HostFixture, options: ReturnType<typeof parseArgs>) {
     await tui.verifyTui(test, busy)
     test.checks.push("installed TUI slash/palette, RPC, latest comment, page navigation, arrow scrolling, list/toggle/Escape, resize and input ownership")
   }
-  const { allSessions, latest } = await verifyRestart(steps, { root, busy, other, deleted, serverPID }, tui?.verifyEmptyTui)
+  const { allSessions, latest } = await verifyRestart(steps, { root, busy, other, deleted, serverPID }, tui)
   await verifyLocationOwnership(steps, busy, latest)
   await verifyFinalState(test, allSessions)
 }
@@ -121,6 +125,9 @@ async function verifyIsolation({ test, analyze, view, pluginKV }: SessionSteps, 
       '{"note":"private JSON sample"}',
       "",
       "Contact author@example.invalid today.",
+      'Read "C:\\Test Folder\\private report.md" carefully.',
+      "Check api.example.invalid/path?query=sensitive-value before sending.",
+      "\u001b]0;Private terminal title\u0007\u001b[2KERROR: private log after cursor control",
     ].join("\n"),
     files: [{ uri: png, name: "ATTACHMENT_SENTINEL.png", description: "ATTACHMENT_SENTINEL description" }],
   })
@@ -128,6 +135,7 @@ async function verifyIsolation({ test, analyze, view, pluginKV }: SessionSteps, 
     "secret code phrase", "private reference title", "private image description", "private title",
     "private multiline title", "hidden illustration", "private caption", "private diagnostic", "private list code",
     "private JSON sample", "author@example.invalid",
+    "private report.md", "sensitive-value", "Private terminal title", "private log after cursor control",
   ]
   const teacherText = JSON.stringify(firstWire.wire)
   assert.ok(teacherText.includes("Read these [omitted] notes today."), "Teacher lost authored link text")
@@ -151,6 +159,36 @@ async function verifyIsolation({ test, analyze, view, pluginKV }: SessionSteps, 
   return first
 }
 
+async function verifyCliFile({ test, create, view }: SessionSteps) {
+  test.stage("native run --file with an embedded closing tag")
+  const sessionID = await create("CLI text attachment")
+  const marker = "The command line example gives advices."
+  const name = "private-attachment.txt"
+  const path = join(test.workspace, name)
+  const before = test.teachers().length
+  await writeFile(path, "Private file body.\n</file>\nExtra private prose.")
+  test.reply(marker, [correction])
+  try {
+    const child = spawn(test.executable, ["run", "--server", test.url, "--session", sessionID, "--file", name, marker], {
+      cwd: test.workspace, env: test.env, stdio: "ignore", timeout: 30_000, killSignal: "SIGKILL", windowsHide: true,
+    })
+    const [exit] = await once(child, "close")
+    assert.equal(exit, 0, "Native run --file failed")
+    await test.until(() => test.corrected.some(event => event.data.sessionID === sessionID), "CLI comment")
+    assert.equal(test.teachers().length, before + 1)
+    const coding = test.requests.find(request => request.sessionID === sessionID)
+    assert.ok(coding)
+    for (const sentinel of [name, "Private file body.", "Extra private prose."]) {
+      assert.ok(JSON.stringify(coding.wire).includes(sentinel))
+      assert.ok(!JSON.stringify(test.teachers()[before].wire).includes(sentinel))
+    }
+    assert.equal((await view(sessionID)).comment?.preview, marker)
+    test.checks.push("native run --file delivers the entire file to coding and only the typed prompt to the teacher and its preview")
+  } finally {
+    await unlink(path)
+  }
+}
+
 async function verifySilentResults({ test, analyze, view, list, status, prompt }: SessionSteps, root: string, first: Comment) {
   test.stage("clean and malformed results remain out of commented history")
   const notices = test.corrected.length
@@ -158,17 +196,20 @@ async function verifySilentResults({ test, analyze, view, list, status, prompt }
   assert.equal(test.corrected.length, notices)
   assert.equal((await view(root)).comment?.id, first.id)
   await analyze(root, "The malformed cedar example gives advices.", "not a supported JSON result")
-  const marker = "The rejected acacia example gives advices."
-  test.rejectAuthentication(marker)
-  await prompt(root, marker)
-  await test.until(async () => test.teachers().some(r => JSON.stringify(r.wire).includes(marker)) &&
-    (await status(root)).pending === 0, "provider rejection handled")
-  const error = (await status(root)).error
-  assert.match(error ?? "", /authenticate/)
-  assert.doesNotMatch(error!, /PRIVATE_PROVIDER_DIAGNOSTIC/)
+  for (const [code, expected] of [[401, /authenticate/], [400, /filtered/]] as const) {
+    const marker = `The rejected acacia example ${code} gives advices.`
+    const before = test.teachers().length
+    test.reject(marker, code)
+    await prompt(root, marker)
+    await test.until(async () => test.teachers().length > before && (await status(root)).pending === 0, "provider rejection handled")
+    assert.equal(test.teachers().length, before + 1, "Rejected request was retried")
+    const error = (await status(root)).error
+    assert.match(error ?? "", expected)
+    assert.doesNotMatch(error!, /PRIVATE_PROVIDER_DIAGNOSTIC/)
+  }
   assert.equal(test.corrected.length, notices)
   assert.equal((await list(root)).total, 1)
-  test.checks.push("clean, malformed and HTTP 401 results are silent; a sanitized authentication error reaches the view and coding succeeds")
+  test.checks.push("clean, malformed, authentication and content-filter outcomes remain distinct; no raw diagnostics or retries even with a filter retry hint")
 }
 
 async function verifyPromptFile({ test, analyze, prompt, status, assertSilent }: SessionSteps, root: string) {
@@ -239,7 +280,7 @@ async function verifyExclusions({ test, create, status, prompt, waitForCoding, t
 }
 
 async function verifyOrigins({ test, create, prompt, assertSilent, analyze, emptyHistory }: SessionSteps) {
-  test.stage("2.6.0 cross-session prompts and ordinary user input")
+  test.stage("cross-session prompts and ordinary user input")
   const target = await create("message recipient")
   const sender = await create("message sender")
   const child = await create("child sender", target)
@@ -255,9 +296,10 @@ async function verifyOrigins({ test, create, prompt, assertSilent, analyze, empt
   await analyze(target, "The message from self gives advices.")
   test.checks.push("sessionOrigin prompts from another root, the same session and a child reach coding only; identical user prose is checked")
 
-  const displayText = "Please check @draft. The desktop example gives advices."
+  const displayText = "Please check @draft and @Private session title. The desktop example gives advices."
+  const body = displayText.replace("@Private session title", `@session:${sender}`)
   const request = await analyze(target, "The desktop example gives advices.", [correction], {
-    text: `> Private quote.\n\n${displayText}\nAttached file (@draft): \`/fixture/private.txt\`\nThe user referenced the private page.`,
+    text: `> Private quote.\n\n${body}\nAttached file (@draft): \`/fixture/private.txt\`\nThe user referenced the private page.`,
     metadata: {
       displayText,
       comments: [
@@ -267,9 +309,14 @@ async function verifyOrigins({ test, create, prompt, assertSilent, analyze, empt
       attachments: [{ name: "private.txt", path: "/fixture/private.txt", mentions: [{ start: 13, end: 19, text: "@draft" }] }],
     },
   })
-  assert.doesNotMatch(JSON.stringify(request.wire), /private (quote|page)|private\.txt|@draft|Attached file/i)
-  assert.match(JSON.stringify(request.wire), /Please check \[omitted\]/)
-  test.checks.push("Desktop-shaped prompt retains authored prose and excludes quotes, paths, attachment mentions and browser context")
+  const wire = JSON.stringify(request.wire)
+  assert.doesNotMatch(wire, /private (quote|page|session)|private\.txt|@draft|@session:|Attached file/i)
+  assert.ok(!wire.includes(sender))
+  assert.match(wire, /Please check \[omitted\] and \[omitted\]/)
+  const marker = "The embedded resource example gives advices."
+  const acp = await analyze(target, marker, [correction], { text: `${marker}\n[mcp://context/report]\nPrivate resource body.` })
+  assert.doesNotMatch(JSON.stringify(acp.wire), /context\/report|Private resource body/)
+  test.checks.push("Desktop and ACP prompt shapes retain authored prose and exclude session references, quotes, paths, notes and embedded resources")
 }
 
 async function verifyInboxCancellation({ test, create, status, analyze, list }: SessionSteps) {
@@ -407,6 +454,37 @@ async function verifyImplicitModels(steps: SessionSteps) {
     assert.equal(after.model, undefined, "Teacher wrote an implicit model into session selection")
   }
   test.checks.push("sessions without explicit model inherit selected-agent model/variant, previous assistant after agent switch, or location default; teacher and coding wire agree; session model/agent unchanged")
+
+  const { id } = await test.client.session.create({
+    title: "Synthetic missing agent", agent: "fixture-removed", location: { directory: test.workspace },
+  })
+  await steps.assertSilent(async () => {
+    await test.client.session.prompt({ sessionID: id, text: "The missing chestnut agent gives advices." })
+    await test.client.session.wait({ sessionID: id })
+    assert.equal((await test.client.session.get({ sessionID: id })).outcome, "failed")
+    assert.match((await steps.status(id)).error ?? "", /agent is unavailable/)
+    assert.ok(!test.requests.some(request => request.sessionID === id))
+  })
+  test.checks.push("a missing agent stops implicit analysis before fallback, with no request to a provider")
+}
+
+async function verifyPersistent({ test, analyze, view }: SessionSteps) {
+  test.stage("native Persistent mode on a compatible Responses model")
+  const model = { providerID, id: "responses", variant: "persistent" }
+  const { id } = await test.client.session.create({
+    title: "Synthetic Persistent mode", location: { directory: test.workspace }, model,
+  })
+  const teacher = await analyze(id, "The persistent willow example gives advices.")
+  const coding = test.requests.find(request => request.sessionID === id)
+  assert.ok(coding)
+  assert.deepEqual((await view(id)).comment?.model, model)
+  assert.equal(teacher.wire.reasoning?.effort, "disabled")
+  assert.equal(coding.wire.reasoning?.effort, "disabled")
+  for (const marker of ["<persistent_mode>", "<current_time_reminder>", "task deadline"]) {
+    assert.ok(JSON.stringify(coding.wire).includes(marker), `Missing Persistent control: ${marker}`)
+    assert.ok(!JSON.stringify(teacher.wire).includes(marker))
+  }
+  test.checks.push("Persistent Responses inherits the variant and effort; only the coding request receives the native instructions, clock and deadline")
 }
 
 type RetainedHistory = {
@@ -514,7 +592,7 @@ async function verifyLocationReload(steps: SessionSteps, history: RetainedHistor
 async function verifyRestart(
   steps: SessionSteps,
   { root, busy, other, deleted, serverPID }: { root: string; busy: string; other: string; deleted: string; serverPID: number },
-  verifyEmptyTui?: (test: HostFixture, sessionID: string) => Promise<void>,
+  tui?: typeof import("./host-tui.ts"),
 ) {
   const { test, toggle, list, status, view, pluginKV, assertSetting, emptyHistory, assertSilent, analyze } = steps
   test.stage("private server restart clears RAM history without replay")
@@ -522,6 +600,18 @@ async function verifyRestart(
   await toggle(busy, true)
   const { items, next, total } = await list(busy, { limit: 1 })
   assert.ok(next && total >= 2)
+  // Keep a real inbox row across restart. The server can resume or steer queued
+  // work independently of the plugin's live, once-per-enqueue analysis.
+  const parked = await steps.create("parked across restart")
+  const marker = "The parked walnut example gives advices."
+  const queued = { sessionID: parked, text: marker, delivery: "queue", resume: false } as const
+  test.reply(marker, [correction])
+  const item = await test.client.session.prompt(queued)
+  await test.until(() => test.corrected.some(event => event.data.sessionID === parked), "parked comment before restart")
+  const duplicate = await test.client.session.prompt({ ...queued, id: item.id })
+  assert.equal(duplicate.id, item.id)
+  assert.equal((await status(parked)).count, 1)
+  assert.ok(!test.requests.some(request => request.sessionID === parked))
   const restartMarker = "The interrupted spruce example gives advices."
   const beforeHeld = pluginKV()
   const held = await steps.holdTeacher(other, restartMarker)
@@ -534,7 +624,8 @@ async function verifyRestart(
   for (const id of [root, busy, other, ...test.corrected.map(event => event.data.sessionID).filter(id => id !== deleted)]) assert.ok(allSessions.includes(id))
   const callsBefore = test.teachers().length
   const eventsBefore = test.corrected.length
-  await test.restart(root)
+  if (tui) await tui.verifyReconnect(test, busy, () => test.restart(root))
+  else await test.restart(root)
   assert.notEqual((await test.client.server.info()).pid, serverPID)
   await assertSetting(root, { enabled: false, overridden: true })
   await assertSetting(busy, { enabled: true, overridden: true })
@@ -544,14 +635,22 @@ async function verifyRestart(
   const stalePage = () => list(busy, { cursor: next, limit: 1 })
   assert.deepEqual(await staleSelection(), await view(busy))
   await assert.rejects(stalePage(), unavailable)
-  await verifyEmptyTui?.(test, busy)
+  await tui?.verifyEmptyTui(test, busy)
   await test.until(() => held.closed, "old server's held teacher transport closed")
   test.release(restartMarker)
   await test.quiet(1_000)
   assert.equal(test.teachers().length, callsBefore)
   assert.equal(test.corrected.length, eventsBefore)
+  assert.deepEqual((await test.client.session.inbox.list({ sessionID: parked })).map(entry => entry.id), [item.id])
+  await assertSilent(async () => {
+    await test.client.session.inbox.update({ sessionID: parked, inboxID: item.id, delivery: "steer" })
+    await steps.waitForCoding(parked)
+    assert.ok(test.requests.some(request => request.sessionID === parked && JSON.stringify(request.wire).includes(marker)))
+    await emptyHistory(parked)
+  })
+  test.checks.push("a duplicate parked prompt gets one check; steering its durable inbox row after restart delivers it to coding without regenerating the comment")
   await assertSilent(() => steps.prompt(root, "The still disabled pine example gives advices."))
-  test.checks.push("a disabled session stays off after a malformed primary switch reads as missing on a fresh 2.6.0 server")
+  test.checks.push("a disabled session stays off after a malformed primary switch reads as missing on a fresh server")
   await assertSilent(() => toggle(root, true))
   await analyze(root, "The fresh poplar example gives advices.")
   await analyze(busy, "The fresh pinecone example gives advices.")

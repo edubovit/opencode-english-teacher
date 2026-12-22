@@ -39,7 +39,7 @@ export class TeacherModel {
   private readonly remote: TeacherRemote
   private readonly readers = new Set<(state: TeacherState) => void>()
   private disposed = false
-  private viewRequest?: AbortController
+  private viewRequest?: { controller: AbortController; action: "refresh" | "navigate" | "toggle" }
   private listRequest?: { controller: AbortController; paging: boolean; stale: boolean }
   private refreshQueued = false
   private cursors: (string | undefined)[] = [undefined]
@@ -72,7 +72,7 @@ export class TeacherModel {
   }
 
   private cancelRequests() {
-    this.viewRequest?.abort()
+    this.viewRequest?.controller.abort()
     this.viewRequest = undefined
     this.cancelList()
   }
@@ -104,7 +104,7 @@ export class TeacherModel {
       return
     }
     const id = this.state.view?.comment?.id
-    await this.load(id ? { id } : {})
+    await this.load(id ? { id } : {}, "refresh")
   }
 
   changed() {
@@ -123,14 +123,13 @@ export class TeacherModel {
     void this.refresh()
   }
 
-  private beginView(action: "loading" | "toggling") {
-    // Explicit navigation can supersede a read. Refreshes wait for the selected view.
-    this.viewRequest?.abort()
-    const request = new AbortController()
-    this.viewRequest = request
+  private beginView(action: "refresh" | "navigate" | "toggle") {
+    this.viewRequest?.controller.abort()
+    const controller = new AbortController()
+    this.viewRequest = { controller, action }
     const total = knownTotal(this.state)
-    this.update({ [action]: true, error: undefined })
-    return { signal: request.signal, total }
+    this.update({ loading: action !== "toggle", toggling: action === "toggle", error: undefined })
+    return { signal: controller.signal, total }
   }
 
   private finishView(view: View) {
@@ -139,9 +138,9 @@ export class TeacherModel {
     this.refreshIfNeeded()
   }
 
-  private async load(selection: Selection) {
+  private async load(selection: Selection, action: "navigate" | "refresh" = "navigate") {
     if (this.disposed || this.state.toggling) return
-    const { signal, total } = this.beginView("loading")
+    const { signal, total } = this.beginView(action)
     let view: View
     try {
       view = await this.remote.view(selection, signal)
@@ -166,8 +165,11 @@ export class TeacherModel {
 
   async toggle() {
     const view = this.state.view
-    if (this.disposed || !view?.status.eligible || this.state.loading || this.state.toggling) return
-    const { signal, total } = this.beginView("toggling")
+    if (this.disposed || !view?.status.eligible) return
+    // Supersede a status refresh, not a pending selection or another write.
+    if (this.viewRequest && this.viewRequest.action !== "refresh") return
+    if (this.viewRequest) this.refreshQueued = true
+    const { signal, total } = this.beginView("toggle")
     let status: View["status"]
     try {
       status = await this.remote.setEnabled(!view.status.enabled, signal)

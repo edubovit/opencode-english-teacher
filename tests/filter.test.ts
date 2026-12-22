@@ -47,6 +47,19 @@ test("omits email addresses while preserving surrounding words and punctuation",
   assert.equal(prepareText("Ask [my team](mailto:me@example.com) about `me@example.com`."), "Ask my team about [omitted].")
 })
 
+test("keeps quoted paths with spaces and URL query values out of the selected prose", () => {
+  for (const file of ["C:\\Users\\Test Person\\draft report.md", "/mnt/shared folder/private report.md", "../private file.txt"]) {
+    assert.equal(prepareText(`Read "${file}" carefully.`), 'Read "[omitted]" carefully.')
+    assert.equal(prepareText(`Look at '${file}' again.`), "Look at '[omitted]' again.")
+  }
+  for (const uri of ["ssh://user@example.com:2333/private", "file:///C:/Users/Test%20Person/photo.png",
+    "git+https://user@example.com/repo", "api.example.com/v1?token=PRIVATE", "/route?name=PRIVATE#id",
+    "api.example.com:8443/path?token=PRIVATE", "example.com?token=PRIVATE", "mailto:me@example.com?subject=PRIVATE"]) {
+    assert.equal(prepareText(`Please check ${uri} today.`), "Please check [omitted] today.")
+  }
+  assert.equal(prepareText("They say 'this are wrong' today."), "They say 'this are wrong' today.")
+})
+
 test("ignores indented or colorized terminal output, including standalone logs", () => {
   const logs = [
     "  [ERROR] failed to write",
@@ -67,6 +80,17 @@ test("strips OSC 8 hyperlink metadata and retains the visible label", () => {
     assert.equal(safeText(text), "Read this guide today.")
     assert.equal(prepareText(text), "Read this guide today.")
   }
+})
+
+test("pasted terminal titles, clipboard commands and cursor movements do not expose hidden text or logs", () => {
+  const terminal = [
+    "\u001b]0;Private terminal title\u001b\\",
+    "\u009d52;c;Q2xpcGJvYXJk\u009c",
+    "\u001b[2K\u001b[1GERROR: private diagnostic\u001b[0m",
+    "\u009b?25lWARN: copied output\u009b?25h",
+  ].join("\n")
+  assert.equal(prepareText(terminal), "")
+  assert.equal(prepareText(`I has an issue.\n${terminal}\nPlease help.`), "I has an issue.\n\nPlease help.")
 })
 
 test("keeps Markdown lists, mixed-language English, and original link labels", () => {

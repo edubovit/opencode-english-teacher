@@ -4,12 +4,15 @@ export const omitted = "[omitted]"
 // removed block (a hard boundary) from an inline example inside a link label.
 const removedBlock = "\0"
 const controls = /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f\u202a-\u202e\u2066-\u2069]/gu
-const hyperlink = /(?:\u001b\]|\u009d)8;[^\u0000-\u001f\u007f-\u009f]*(?:\u0007|\u001b\\|\u009c)/gu
+// Remove whole terminal sequences before stripping individual controls. OSC
+// includes window titles, clipboard data and the destination of a hyperlink.
+const osc = /(?:\u001b\]|\u009d)[^\u0000-\u001f\u007f-\u009f]*(?:\u0007|\u001b\\|\u009c)/gu
+const csi = /(?:\u001b\[|\u009b)[0-?]*[ -/]*[@-~]/gu
 
 export function safeText(text: string): string {
   return text.replace(/\r\n?/g, "\n")
-    .replace(hyperlink, "")
-    .replace(/(?:\u001b\[|\u009b)[\d;:]*m/gu, "")
+    .replace(osc, "")
+    .replace(csi, "")
     .replace(controls, "")
 }
 
@@ -242,8 +245,11 @@ function referenceLength(lines: string[], index: number): number {
   return length
 }
 
-const email = /(?<![\p{L}\p{N}._%+'-])(?<quote>'?)(?:mailto:)?[\p{L}\p{N}._%+'-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+/giu
-const technical = /(?:https?:\/\/|www\.|\b[A-Za-z]:[\\/]|\\\\)[^\s<>]+|(?<!\w)(?:\.{0,2}\/|~\/)[\w./\\-]+|(?<![\w.:/\\-])(?:[\w.-]+[/\\])+[\w./\\-]+|\b[\w]+(?:_[\w]+)+\b|\b[a-z]+(?:[A-Z][a-z0-9]+)+\b/gu
+const email = /(?<![\p{L}\p{N}._%+'-])(?<quote>'?)(?:mailto:)?[\p{L}\p{N}._%+'-]+@[\p{L}\p{N}-]+(?:\.[\p{L}\p{N}-]+)+(?:[?#/][^\s<>]+)?/giu
+const quotedPath = /(["'])(?:[A-Za-z]:[\\/]|\\\\|\.{0,2}\/|~\/).*?\1/gu
+const address = /(?:\b[A-Za-z][\w+.-]{0,31}:\/\/|www\.|(?<![\w.-])(?:[\w-]+\.)+[\w-]+(?::\d+)?[/?#]|\b[A-Za-z]:[\\/]|\\\\)[^\s<>]+/gu
+const path = /(?:(?<!\w)(?:\.{0,2}\/|~\/)|(?<![\w.:/\\-])(?:[\w.-]+[/\\])+)[\w./\\-]+(?:[?#][^\s<>]*)?/gu
+const identifier = /\b\w+(?:_\w+)+\b|\b[a-z]+(?:[A-Z][a-z0-9]+)+\b/gu
 const logLine = /^\s*(?:\d{4}-\d\d-\d\d[T ][\d:.+-]+|\[?(?:INFO|DEBUG|WARN(?:ING)?|ERROR|TRACE|FATAL)\]?[: ]|Traceback \(|File ".+", line \d+|at [\w.$]+\s*\(|(?:\w*Error|Exception):|(?:PS [^>]*>|\$)\s)/u
 const codeLine = /^\s*(?:import .+ from ["']|(?:const|let|var) [\w$]+\s*=|(?:export )?(?:async )?function \w+\(|(?:class|def) \w+\s*[(:(])/u
 const diffHeader = /^(?:diff --git |index [\da-f]+\.\.|@@ )/u
@@ -277,7 +283,12 @@ function selectProse(lines: string[]): string {
   if (selected.some(hasLinkSyntax)) selected = replaceParagraphs(selected, linkLabels)
   for (let index = 0; index < selected.length; index++) {
     if (!selected[index]) continue
-    const prose = selected[index].replace(email, `$<quote>${omitted}`).replace(technical, omitted)
+    const prose = selected[index]
+      .replace(quotedPath, `$1${omitted}$1`)
+      .replace(email, `$<quote>${omitted}`)
+      .replace(address, omitted)
+      .replace(path, omitted)
+      .replace(identifier, omitted)
     selected[index] = /\p{Script=Latin}/u.test(prose.replaceAll(omitted, "")) ? prose : ""
   }
   return selected.join("\n").replace(/\n{3,}/g, "\n\n").trim()

@@ -5,7 +5,7 @@ import { createServer, type IncomingMessage, type ServerResponse } from "node:ht
 import type { Correction } from "../src/contracts.ts"
 
 export const providerID = "english-smoke-fixture"
-const hostRevision = "9399e28ed575268f8fedd04d790b7c32c0352b54"
+const hostRevision = "e78283a2217c8c7501c5b45a4687ab1781f8e8c2"
 export const headerEvidence = {
   revision: hostRevision,
   session: `https://github.com/anomalyco/opencode/blob/${hostRevision}/packages/core/src/session/model-request.ts`,
@@ -30,7 +30,7 @@ export type Captured = {
   closed: boolean
   finished: boolean
 }
-type Reply = { text: string; held: boolean } | { status: 401 }
+type Reply = { text: string; held: boolean } | { status: 400 | 401 }
 type Hold = { response: ServerResponse; finish(): void; captured: Captured }
 
 async function capture(request: IncomingMessage): Promise<Captured> {
@@ -137,8 +137,11 @@ export function syntheticProvider(apiKey: string, fail: (error: unknown) => void
       analyzed.add(marker)
       const reply = replies.get(marker)!
       if ("status" in reply) {
+        // Content filters must win over the provider's generic retry hint.
+        if (reply.status === 400) response.setHeader("x-should-retry", "true")
+        const code = reply.status === 400 ? "content_filter" : "authentication_error"
         response.writeHead(reply.status, { "content-type": "application/json" }).end(JSON.stringify({
-          error: { type: "authentication_error", message: "PRIVATE_PROVIDER_DIAGNOSTIC" },
+          error: { type: code, code, message: "PRIVATE_PROVIDER_DIAGNOSTIC" },
         }))
         captured.finished = true
         return
@@ -186,7 +189,10 @@ export function syntheticProvider(apiKey: string, fail: (error: unknown) => void
         settings: { baseURL: `http://127.0.0.1:${address.port}/v1`, apiKey, encoding: "none", transport: "http" },
         models: {
           source: model, teacher: model, disabled: { ...model, disabled: true },
-          responses: { ...model, package: "@opencode/ai/providers/openai-compatible/responses" },
+          responses: {
+            ...model, package: "@opencode/ai/providers/openai-compatible/responses",
+            variants: [...model.variants, { id: "persistent", settings: { reasoningEffort: "disabled" } }],
+          },
         },
       }
     },
@@ -199,7 +205,7 @@ export function syntheticProvider(apiKey: string, fail: (error: unknown) => void
     },
     controls: {
       requests, teachers,
-      rejectAuthentication(marker: string) { replies.set(marker, { status: 401 }) },
+      reject(marker: string, status: 400 | 401) { replies.set(marker, { status }) },
       reply(marker: string, corrections: Correction[] | string, held = false) {
         assert.ok(!replies.has(marker), "Fixture markers must be unique")
         replies.set(marker, { text: typeof corrections === "string" ? corrections : JSON.stringify({ corrections }), held })
